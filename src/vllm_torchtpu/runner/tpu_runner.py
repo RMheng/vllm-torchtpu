@@ -191,6 +191,7 @@ from vllm_torchtpu.runner import (
     spec_boundary_state,
     thinking_budget_tracker,
     token_id_logprobs,
+    token_lookback,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
@@ -749,6 +750,7 @@ class TPUModelRunner(GPUModelRunner):
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
+    _token_lookback: token_lookback.TokenLookbackBuffer | None = None
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
@@ -3868,6 +3870,8 @@ class TPUModelRunner(GPUModelRunner):
         # sample_tokens() waits on their copy. Nothing maps then, and under PCP
         # the full-size index arrays below would not match this rank's shard of
         # position_ids.
+        rejected_seq_idx: torch.Tensor | None = None
+        spec_num_rejected: torch.Tensor | None = None
         if subtract_rejected:
             assert self._pre_async_results is not None
             seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
@@ -3881,16 +3885,18 @@ class TPUModelRunner(GPUModelRunner):
                     seq_idx_np[i] = pos
                     pos_idx_np[acc : acc + n_sched] = pos
                 acc += n_sched
+            rejected_seq_idx = self._upload_unless_unchanged(
+                "rejected_seq_idx", torch.from_numpy(seq_idx_np)
+            )
             subtract_idx = (
-                self._upload_unless_unchanged(
-                    "rejected_seq_idx", torch.from_numpy(seq_idx_np)
-                ),
+                rejected_seq_idx,
                 self._upload_unless_unchanged(
                     "rejected_pos_idx", torch.from_numpy(pos_idx_np)
                 ),
             )
             num_rejected = self._pre_async_results.spec_decode_num_rejected_tokens
             assert num_rejected is not None
+            spec_num_rejected = num_rejected
             if packed_rejected:
                 seq_lens, self.position_ids = compiled_subtract_rejected_packed(
                     self._stage_seq_lens_positions(
@@ -4089,6 +4095,19 @@ class TPUModelRunner(GPUModelRunner):
                 self._prefill_ckpt_offsets_cpu[:target_num_reqs],
             )
 
+        if self._token_lookback is not None:
+            self._token_lookback.prepare(
+                self.input_batch,
+                num_reqs,
+                start_index=start_index,
+                replay_starts=(
+                    self._bounded_replay.replay_starts
+                    if self._bounded_replay is not None
+                    else None
+                ),
+                num_rejected=spec_num_rejected,
+                rejected_seq_idx=rejected_seq_idx,
+            )
         is_all_layout = (
             layout_plan is not None and layout_plan.kind is SequenceLayoutKind.ALL
         )
@@ -6582,6 +6601,16 @@ class TPUModelRunner(GPUModelRunner):
         if self.is_pooling_model:
             self._resolve_static_pooler()
         self._needs_host_schedule = isinstance(self.model, utils.HostScheduleModel)
+        # Allocate reusable lookback buffers after model load (TPUModelRunner
+        # does not delegate to GPUModelRunner.load_model); H2D uploads in
+        # _prepare_inputs share the runner's input staging fence.
+        self._token_lookback = token_lookback.TokenLookbackBuffer.from_model(
+            self.model,
+            max_num_reqs=self.max_num_reqs,
+            device=self.device,
+            async_scheduling=bool(self.scheduler_config.async_scheduling),
+            speculative_config=self.speculative_config,
+        )
         if self.parallel_config.pipeline_parallel_size > 1:
             # A sparse model's layers share one top-k index table, and under a
             # pipeline the layer that writes it and the layers that reuse it
@@ -7198,6 +7227,8 @@ class TPUModelRunner(GPUModelRunner):
             padding_state.update(
                 sum(profile_query_lens) if profiling else 0, num_tokens
             )
+        if self._token_lookback is not None:
+            self._token_lookback.prepare_dummy()
         self._record_input_staging_fence()
         intermediate_tensors = None
         if through_handoff:
@@ -7234,6 +7265,11 @@ class TPUModelRunner(GPUModelRunner):
             if profiling:
                 # The inputs reach the device before the clock starts.
                 inputs = [t for t in (input_ids, inputs_embeds) if t is not None]
+                if (
+                    self._token_lookback is not None
+                    and self._token_lookback.current is not None
+                ):
+                    inputs.append(self._token_lookback.current)
                 if intermediate_tensors is not None:
                     inputs += list(intermediate_tensors.tensors.values())
                 if self._pp_topk_buffer is not None:
@@ -9941,6 +9977,11 @@ class TPUModelRunner(GPUModelRunner):
         kwargs = {}
         if intermediate_tensors is not None:
             kwargs["intermediate_tensors"] = intermediate_tensors
+        if (
+            self._token_lookback is not None
+            and self._token_lookback.current is not None
+        ):
+            kwargs["lookback_token_ids"] = self._token_lookback.current
         out = self.model(
             input_ids=input_ids,
             positions=positions,
