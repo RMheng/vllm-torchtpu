@@ -168,6 +168,45 @@ _EXPERT_WEIGHT_SUFFIXES = (
 # runs, so ``_should_skip_weight_tpu`` skips those tensors before ``get_tensor``.
 _unused_weight_predicate: Callable[[str], bool] | None = None
 
+# A model's expert placement for weight loading (`register_expert_load_policy`);
+# None (the default) keeps the stock expert filter and writes.
+_EXPERT_LOAD_POLICY: typing.Any = None
+# True once ``patch_moe_expert_write_staging`` wraps the expert weight loader,
+# so a policy can rely on seeing every expert write (`note_write`).
+EXPERT_WRITE_HOOK = False
+
+
+def register_expert_load_policy(policy: typing.Any) -> None:
+    """Let a model place experts on ranks its own way while loading weights.
+
+    Off by default. ``policy`` provides:
+
+    - ``skip_expert_tensor(name, expert_id, local_expert_ids) -> bool | None``:
+      whether this rank skips the checkpoint tensor of ``expert_id``; None
+      leaves the decision to the stock filter.
+    - ``keeps_all_experts() -> bool``: the rank needs every expert's weights
+      (no expert filter at all, like EPLB).
+    - ``loading(model)``: a context manager around the loader's
+      ``load_weights``.
+    - ``widen_external_filter()``: called before the weights iterator is
+      built, to widen a launcher's own expert filter.
+    - ``note_write(layer, local_id, result, expert_id, weight_name,
+      shard_id)``: called after every expert write of the staging loader.
+
+    Only the Run:AI streaming loader (``--load-format runai_streamer``)
+    applies a policy; ``DefaultModelLoader`` raises while one is registered.
+    The latest registration wins; None turns the policy off.
+    """
+    global _EXPERT_LOAD_POLICY
+    _EXPERT_LOAD_POLICY = policy
+
+
+def _note_expert_write(layer, local_id, result, expert_id, weight_name, shard_id):
+    if _EXPERT_LOAD_POLICY is not None:
+        _EXPERT_LOAD_POLICY.note_write(
+            layer, local_id, result, expert_id, weight_name, shard_id
+        )
+
 
 def _should_skip(name: str, local_expert_ids: set[int]) -> bool:
     from vllm.model_executor.model_loader.ep_weight_filter import parse_expert_id
@@ -179,6 +218,10 @@ def _should_skip(name: str, local_expert_ids: set[int]) -> bool:
         return False
     if not name.endswith(_EXPERT_WEIGHT_SUFFIXES):
         return False
+    if _EXPERT_LOAD_POLICY is not None:
+        skip = _EXPERT_LOAD_POLICY.skip_expert_tensor(name, expert_id, local_expert_ids)
+        if skip is not None:
+            return skip
     if expert_placement.has_applied_layers():
         # The placement's rank list for this tensor's layer, at the EP rank the
         # layer's expert map was built for -- so the fetch and the expert map
@@ -232,7 +275,10 @@ def _compute_local_expert_ids(model_config=None) -> set[int] | None:
     ):
         return None
     # EPLB redundant slots may need foreign logical experts; do not filter.
-    if parallel_config.enable_eplb:
+    # Same for a model policy that keeps every expert on each rank.
+    if parallel_config.enable_eplb or (
+        _EXPERT_LOAD_POLICY is not None and _EXPERT_LOAD_POLICY.keeps_all_experts()
+    ):
         return None
     num_experts = model_config.get_num_experts()
     if num_experts <= 0:
@@ -674,7 +720,10 @@ def patch_runai_sharded_expert_streaming() -> None:
         self._loading_model = model
         self._loading_model_config = model_config
         try:
-            return original_load_weights(self, model, model_config)
+            if _EXPERT_LOAD_POLICY is None:
+                return original_load_weights(self, model, model_config)
+            with _EXPERT_LOAD_POLICY.loading(model):
+                return original_load_weights(self, model, model_config)
         finally:
             self._loading_model = None
             self._loading_model_config = None
@@ -685,6 +734,8 @@ def patch_runai_sharded_expert_streaming() -> None:
         revision: str | None,
         is_unused_weight: Callable[[str], bool] | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        if _EXPERT_LOAD_POLICY is not None:
+            _EXPERT_LOAD_POLICY.widen_external_filter()
         try:
             local_expert_ids = _compute_local_expert_ids(self._loading_model_config)
         except AttributeError:
@@ -819,6 +870,14 @@ def patch_default_loader_ep_weight_filter() -> None:
 
     @functools.wraps(original_get_weights_iterator)
     def _get_weights_iterator(self, source):
+        if _EXPERT_LOAD_POLICY is not None:
+            # This loader builds its expert filter upstream and never enters
+            # the policy's `loading` or reads `keeps_all_experts`, so it would
+            # load a different expert set than the policy asks for.
+            raise NotImplementedError(
+                "An expert-load policy (register_expert_load_policy) is "
+                "supported only with --load-format runai_streamer."
+            )
         is_unused = source.is_unused_weight
         if is_unused is None:
             return original_get_weights_iterator(self, source)
@@ -1473,12 +1532,13 @@ def patch_moe_expert_write_staging() -> None:
     ):
         # Experts of other ranks and parameters already written early take
         # the direct path, which skips or writes them as before.
+        local_id = self._map_global_expert_id_to_local_expert_id(expert_id)
         if (
             param.data.device.type != "tpu"
             or not stager.staging(param)
-            or self._map_global_expert_id_to_local_expert_id(expert_id) == -1
+            or local_id == -1
         ):
-            return orig_weight_loader(
+            result = orig_weight_loader(
                 self,
                 param,
                 loaded_weight,
@@ -1487,6 +1547,8 @@ def patch_moe_expert_write_staging() -> None:
                 expert_id,
                 return_success=return_success,
             )
+            _note_expert_write(self, local_id, result, expert_id, weight_name, shard_id)
+            return result
         result = orig_weight_loader(
             self,
             stager.host_param(param),
@@ -1498,6 +1560,7 @@ def patch_moe_expert_write_staging() -> None:
         )
         if result is not False:
             stager.written(param, expert_id, shard_id)
+        _note_expert_write(self, local_id, result, expert_id, weight_name, shard_id)
         calls[0] += 1
         if calls[0] % 1000 == 0:
             logger.debug(
@@ -1529,6 +1592,8 @@ def patch_moe_expert_write_staging() -> None:
 
     RoutedExperts.weight_loader = weight_loader
     RoutedExperts._tpu_expert_staging_patch = True
+    global EXPERT_WRITE_HOOK
+    EXPERT_WRITE_HOOK = True
     base_loader.process_weights_after_loading = process_weights_after_loading
     logger.info(
         "Applied TPU patch: expert parameters are staged on the host "
