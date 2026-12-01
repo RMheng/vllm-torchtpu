@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import torch
 
-_padding_state: "TokenPaddingState | None" = None
+_padding_state: "TokenPaddingState | _RowSubsetPadding | None" = None
 # Rows past the largest bucket (see `TokenPaddingState.create`). One row would
 # keep `[:num_tokens]` inside the buffer; a whole 128-row block (one TPU lane
 # tile) keeps the buffer length a multiple of 128 whenever the largest bucket
@@ -121,6 +123,58 @@ def get_local_valid_tokens() -> torch.Tensor | None:
     return _padding_state.local_valid_tokens
 
 
+class _RowSubsetPadding:
+    """A TokenPaddingState's mask seen through a row selection, read lazily so
+    a forward that never reads the mask does not trace it. Its mask has the
+    subset's rows only, not the base state's allocated length. A nested
+    selection maps the rows of the enclosing one."""
+
+    def __init__(
+        self,
+        base: "TokenPaddingState | _RowSubsetPadding",
+        select: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None:
+        self._base, self._select = base, select
+
+    @property
+    def local_padding_mask(self) -> torch.Tensor:
+        return self._select(self._base.local_padding_mask)
+
+    @property
+    def local_valid_tokens(self) -> torch.Tensor | None:
+        if self._base.local_valid_tokens is None:
+            return None
+        # The count says rows [0, count) are valid: a selection of rows in
+        # another order has no such prefix.
+        raise NotImplementedError(
+            "padding_of_rows: the valid-row count (TPU_MOE_SKIP_PADDED_TOKENS "
+            "on an unquantized MoE) cannot describe a row selection."
+        )
+
+    def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
+        return self.local_padding_mask[:num_tokens]
+
+    def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
+        self._base.update(local_valid_tokens, local_padded_tokens)
+
+
+@contextlib.contextmanager
+def padding_of_rows(select: Callable[[torch.Tensor], torch.Tensor]) -> Iterator[None]:
+    """Inside, a forward over a reordering or subset of the step's rows sees
+    those rows' padding: ``select`` maps the step's per-row mask to the rows'
+    mask, in their order (traced, so it may index the device mask). A model
+    whose layers see the step's rows reordered (e.g. sequence-parallel row
+    pieces) wraps that part of its forward in it."""
+    global _padding_state
+    saved = _padding_state
+    if saved is not None:
+        _padding_state = _RowSubsetPadding(saved, select)
+    try:
+        yield
+    finally:
+        _padding_state = saved
+
+
 def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
     """Describe the rows of the next forward: [num_valid_tokens,
     num_padded_tokens) are padding. A no-op when no padding state is set.
@@ -133,7 +187,9 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
 
 
 def _local_padding_mask(
-    state: TokenPaddingState, num_tokens: int, is_sequence_parallel: bool
+    state: "TokenPaddingState | _RowSubsetPadding",
+    num_tokens: int,
+    is_sequence_parallel: bool,
 ) -> torch.Tensor:
     """The padding mask of this rank's `num_tokens` local rows.
 
@@ -143,6 +199,12 @@ def _local_padding_mask(
     """
     if not is_sequence_parallel:
         return state.get_local_padding_mask(num_tokens)
+    if isinstance(state, _RowSubsetPadding):
+        # This rank's shard is a slice of the step's rows in step order; a
+        # selection has no such shard.
+        raise NotImplementedError(
+            "Sequence-parallel MoE inside padding_of_rows is not supported."
+        )
     if state.sequence_parallel_rank is None:
         raise ValueError(
             "Sequence-parallel MoE needs a TokenPaddingState created with "
