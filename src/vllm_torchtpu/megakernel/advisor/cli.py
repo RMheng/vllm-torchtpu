@@ -87,6 +87,7 @@ from .serve import (
 from .specs import (
     VALID_SOURCE_SCOPES,
     DispatchRegime,
+    ExecutionMode,
     MeasurementsData,
     MoEMode,
     ObjectiveMode,
@@ -515,6 +516,12 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         default="step",
         help="Optimization objective.",
     )
+    parser.add_argument(
+        "--execution",
+        choices=get_args(ExecutionMode),
+        default=None,
+        help="Step execution mode (`full` or Chunked Encoder-Decoder `ced`).",
+    )
 
 
 def _add_output_args(parser: argparse.ArgumentParser) -> None:
@@ -702,6 +709,7 @@ CLI_VALUE_FLAGS: frozenset[str] = frozenset(
         "--host-head-us",
         "--dispatch-regime",
         "--objective",
+        "--execution",
         "--measurements",
         "--html",
         "--workbench-html",
@@ -748,8 +756,14 @@ FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
         "--chunk-size",
         "--prefix-hit-rate",
         "--spec-tokens",
+        "--execution",
     ),
-    "single_verify": ("--microbatches", "--chunk-size", "--prefix-hit-rate"),
+    "single_verify": (
+        "--microbatches",
+        "--chunk-size",
+        "--prefix-hit-rate",
+        "--execution",
+    ),
     "single_prefill": (
         "--decoding-seqs",
         "--output-tok-s",
@@ -798,6 +812,7 @@ FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
         "--act-dtype",
         "--kv-dtype",
         "--state-dtype",
+        "--execution",
         "--config",
         "--hf-repo",
         "--decoding-seqs",
@@ -1067,6 +1082,7 @@ def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
         hbm_utilization_cap=args.hbm_utilization_cap,
         dispatch_regime=args.dispatch_regime,
         objective=args.objective,
+        execution=args.execution,
         kv_page_size=(
             TURBOQUANT_DEFAULT_PAGE_SIZE
             if args.kv_page_size is None
@@ -1339,6 +1355,7 @@ def _run_single_command(
             ep=ep_degree,
             phase=phase,
             base_workload=base_workload,
+            execution=args.execution,
             kv_page_size=args.kv_page_size,
             measurements=measurements_path,
         )

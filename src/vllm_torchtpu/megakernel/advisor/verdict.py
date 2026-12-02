@@ -461,7 +461,12 @@ def _resolve_collective_call_prior(
         return _PriorInterval(rounded_us, rounded_us, rounded_us, "MEASURED", src)
     call_factor = PER_OP_COLLECTIVE_CALL_FACTOR if path == COLLECTIVE_PATH_XLA else 1
     hbm_staging_s = (
-        (XLA_COLLECTIVE_HBM_STAGING_PASSES * expected_bytes) / scope_context.bw_hbm
+        (
+            XLA_COLLECTIVE_HBM_STAGING_PASSES
+            * expected_bytes
+            * scope_context.ced_token_scale
+        )
+        / scope_context.bw_hbm
         if path == COLLECTIVE_PATH_XLA
         else 0.0
     )
@@ -1530,7 +1535,7 @@ def _build_e2e_provenance_terms(
         step_floor_src = (
             f"end-to-end PP={workload.pp} roofline floor "
             f"({inputs.profile.num_layers} layers + {workload.pp - 1} handoffs"
-            f"{extra}, scope={fastest.scope})"
+            f"{extra}, equal-count stage partition, scope={fastest.scope})"
         )
     else:
         e2e_delta_ops = delta_ops * lat_mult
@@ -1931,7 +1936,10 @@ def _collective_hop_counts(
     )
     a2a_factor_hops = a2a_hops if scope_context.eff_tp > 1 else 0
     dcp_ranks = effective_dcp(workload)
-    if scope_context.has_dsa:
+    if scope_context.has_dsa and (
+        scope_context.dcp_post_attn_hops > 0
+        or scope_context.dcp_query_all_gather_hops > 0
+    ):
         dcp_total_hops = (
             scope_context.dcp_post_attn_hops + scope_context.dcp_query_all_gather_hops
         )
@@ -2439,6 +2447,7 @@ def _apply_saturation_comparison(
         dcp=effective_dcp(workload),
         pcp=effective_pcp(workload),
         layer_groups=workload.layer_groups,
+        execution=workload.effective_execution,
     )
     if current_layout.label() == preset.saturation.label():
         return outcome
