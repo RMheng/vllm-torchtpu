@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from math import ceil, gcd, log2
 from typing import TYPE_CHECKING, get_args
 
@@ -52,6 +53,7 @@ from .constants import (
 from .models import has_dsa_profile
 from .specs import (
     FusionScope,
+    HostTableBreakSpec,
     MoEMode,
     RingPlan,
     SparseAttnSpec,
@@ -463,6 +465,146 @@ def synthesize_homogeneous_owners(
         for layer_idx in range(num_attn_layers)
     )
     return kv_owners, index_owners
+
+
+def effective_host_table_hbm_resident(
+    table: HostTableBreakSpec, workload: WorkloadSpec
+) -> bool:
+    """Return whether `table` is HBM-resident after applying workload overrides."""
+    for name, is_hbm in workload.effective_host_table_hbm_overrides:
+        if name == table.name:
+            return is_hbm
+    return table.hbm_resident
+
+
+def equal_layer_partition(num_layers: int, num_parts: int) -> tuple[int, ...]:
+    """Partition `num_layers` into `max(1, num_parts)` parts, extras on first."""
+    parts = max(1, num_parts)
+    base, rem = divmod(num_layers, parts)
+    return tuple(base + (1 if idx < rem else 0) for idx in range(parts))
+
+
+def _host_table_break_layers(
+    profile: ModelProfile, workload: WorkloadSpec
+) -> tuple[int, ...]:
+    """Return sorted 0-based layer indices forced by offloaded host tables."""
+    return tuple(
+        sorted(
+            {
+                layer_idx
+                for table in profile.host_tables
+                if not effective_host_table_hbm_resident(table, workload)
+                for layer_idx in table.layers
+                if 0 < layer_idx < profile.num_layers
+            }
+        )
+    )
+
+
+def _has_ced_fusion_break(profile: ModelProfile, workload: WorkloadSpec) -> bool:
+    """Return whether prefill/mixed CED execution introduces a fusion break."""
+    return (
+        workload.effective_execution == "ced"
+        and profile.ced_boundary > 0
+        and workload.phase in ("prefill", "mixed")
+        and 0 < profile.ced_boundary < profile.num_layers
+    )
+
+
+def active_fusion_break_layers(
+    profile: ModelProfile, workload: WorkloadSpec
+) -> tuple[int, ...]:
+    """Return sorted 0-based layer indices that force fusion-break boundaries."""
+    breaks = set(_host_table_break_layers(profile, workload))
+    if _has_ced_fusion_break(profile, workload):
+        breaks.add(profile.ced_boundary)
+    return tuple(sorted(breaks))
+
+
+def fusion_break_layer_groups(
+    num_layers: int, break_layers: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Partition `num_layers` at sorted `break_layers` into contiguous group sizes."""
+    if not break_layers or num_layers <= 1:
+        return ()
+    valid_cuts = sorted(
+        {layer_idx for layer_idx in break_layers if 0 < layer_idx < num_layers}
+    )
+    if not valid_cuts:
+        return ()
+    bounds = (0, *valid_cuts, num_layers)
+    return tuple(high_bound - low_bound for low_bound, high_bound in pairwise(bounds))
+
+
+def layer_groups_cross_fusion_breaks(
+    layer_groups: tuple[int, ...], break_layers: tuple[int, ...]
+) -> bool:
+    """Return whether any contiguous layer group spans across a fusion break."""
+    if not layer_groups or not break_layers:
+        return False
+    cursor = 0
+    for size in layer_groups:
+        next_cursor = cursor + size
+        if any(cursor < break_layer < next_cursor for break_layer in break_layers):
+            return True
+        cursor = next_cursor
+    return False
+
+
+def stage_layer_cuts(num_layers: int, pp: int) -> tuple[int, ...]:
+    """Return 0-based internal layer cut indices separating `pp` stages."""
+    stages = max(1, pp)
+    if stages <= 1 or num_layers <= 1:
+        return ()
+    cuts: list[int] = []
+    cursor = 0
+    for stage_size in equal_layer_partition(num_layers, stages)[:-1]:
+        cursor += stage_size
+        if 0 < cursor < num_layers:
+            cuts.append(cursor)
+    return tuple(cuts)
+
+
+def layer_groups_cross_pp_stages(
+    layer_groups: tuple[int, ...], num_layers: int, pp: int
+) -> bool:
+    """Return whether `layer_groups` spans across any PP stage boundary."""
+    cuts = stage_layer_cuts(num_layers, pp)
+    return bool(cuts) and layer_groups_cross_fusion_breaks(layer_groups, cuts)
+
+
+def active_layer_groups(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    break_layers: tuple[int, ...] | None = None,
+) -> tuple[tuple[int, ...], bool]:
+    """Return `(layer_groups, is_explicit_or_break)` for break checks and layout."""
+    if workload.layer_groups:
+        return workload.layer_groups, True
+    pipeline_stages = max(1, workload.pp)
+    stage_sizes = equal_layer_partition(profile.num_layers, pipeline_stages)
+    layers_local = max(stage_sizes, default=0)
+    if 0 < workload.segment_layers < layers_local:
+        segment_sizes: list[int] = []
+        for stage_size in stage_sizes:
+            stage_remaining = stage_size
+            while stage_remaining > 0:
+                segment_size = min(workload.segment_layers, stage_remaining)
+                segment_sizes.append(segment_size)
+                stage_remaining -= segment_size
+        return tuple(segment_sizes), False
+    stage_cuts = stage_layer_cuts(profile.num_layers, pipeline_stages)
+    breaks = (
+        active_fusion_break_layers(profile, workload)
+        if break_layers is None
+        else break_layers
+    )
+    valid_breaks = tuple(b for b in breaks if 0 < b < profile.num_layers)
+    all_cuts = tuple(sorted(set(stage_cuts) | set(valid_breaks)))
+    if not all_cuts:
+        return (), False
+    groups = fusion_break_layer_groups(profile.num_layers, all_cuts)
+    return groups, bool(valid_breaks)
 
 
 def _dcp_divides_mesh(
@@ -945,41 +1087,71 @@ def ced_has_potential_row_reduction(profile: ModelProfile) -> bool:
     )
 
 
-def _execution_issues(
-    profile: ModelProfile, workload: WorkloadSpec
+def _execution_and_host_table_issues(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
 ) -> list[tuple[str, str]]:
-    """Collect CED execution mode compatibility errors."""
-    if workload.effective_execution != "ced":
-        return []
-    if effective_pcp(workload) > 1:
-        return [
-            (
-                "ced_incompatible_with_pcp",
-                "execution='ced' does not support pcp > 1",
+    """Collect CED execution compatibility and host-table override name errors."""
+    issues: list[tuple[str, str]] = []
+    if workload.effective_execution == "ced":
+        if effective_pcp(workload) > 1:
+            issues.append(
+                (
+                    "ced_incompatible_with_pcp",
+                    "execution='ced' does not support pcp > 1",
+                )
             )
-        ]
-    if not ced_has_potential_row_reduction(profile):
-        return [
-            (
-                "ced_without_row_reduction",
-                f"execution='ced' yields zero CED savings on {profile.name!r} "
-                f"(ced_boundary={profile.ced_boundary})",
-            )
-        ]
-    if workload.phase in ("prefill", "mixed"):
-        uncached_isl = max(1, round(workload.isl * (1.0 - workload.prefix_hit_rate)))
-        if not any(
-            ced_decoder_rows_for_layer(profile, layer_idx, uncached_isl) < uncached_isl
-            for layer_idx in range(profile.ced_boundary, profile.num_layers)
-        ):
-            return [
+        if not ced_has_potential_row_reduction(profile):
+            issues.append(
                 (
                     "ced_without_row_reduction",
                     f"execution='ced' yields zero CED savings on {profile.name!r} "
-                    f"at uncached_isl={uncached_isl}",
+                    f"(ced_boundary={profile.ced_boundary})",
                 )
-            ]
-    return []
+            )
+        elif workload.phase in ("prefill", "mixed"):
+            uncached_isl = max(
+                1, round(workload.isl * (1.0 - workload.prefix_hit_rate))
+            )
+            if not any(
+                ced_decoder_rows_for_layer(profile, layer_idx, uncached_isl)
+                < uncached_isl
+                for layer_idx in range(profile.ced_boundary, profile.num_layers)
+            ):
+                issues.append(
+                    (
+                        "ced_without_row_reduction",
+                        f"execution='ced' yields zero CED savings on {profile.name!r} "
+                        f"at uncached_isl={uncached_isl}",
+                    )
+                )
+    known_tables = {table.name for table in profile.host_tables}
+    unknown_tables = [
+        name
+        for name, _ in workload.effective_host_table_hbm_overrides
+        if name not in known_tables
+    ]
+    if unknown_tables:
+        issues.append(
+            (
+                "unknown_host_table",
+                f"Unknown host table override(s): {', '.join(unknown_tables)}",
+            )
+        )
+    empty_offload_tables = [
+        table.name
+        for table in profile.host_tables
+        if not table.layers and not effective_host_table_hbm_resident(table, workload)
+    ]
+    if empty_offload_tables:
+        issues.append(
+            (
+                "empty_host_table_offload_layers",
+                "Host-table offload requires non-empty layers for table(s): "
+                f"{', '.join(empty_offload_tables)}",
+            )
+        )
+    return issues
 
 
 def _coupling_and_layer_issues(
@@ -990,7 +1162,7 @@ def _coupling_and_layer_issues(
     return [
         *_workload_coupling_issues(profile, workload),
         *_layer_and_dtype_issues(profile, workload),
-        *_execution_issues(profile, workload),
+        *_execution_and_host_table_issues(profile, workload),
     ]
 
 
@@ -1204,6 +1376,13 @@ def evaluate_core_legality(
         or not profile.is_periodic
         or profile.ar_slots_per_layer > CORE_LIMITS.max_ar_slots_per_layer
     )
+    breaks = active_fusion_break_layers(profile, workload)
+    effective_groups, _ = active_layer_groups(profile, workload, breaks)
+    has_active_break = (scope == "whole_step" and bool(breaks)) or (
+        scope == "layer_group"
+        and bool(breaks)
+        and layer_groups_cross_fusion_breaks(effective_groups, breaks)
+    )
     checks = (
         (scope in ("single_layer", "layer_group"), "scope_without_core_counterpart"),
         (
@@ -1223,6 +1402,7 @@ def evaluate_core_legality(
         (workload.phase not in FUSED_ELIGIBLE_PHASES, "phase_not_in_core"),
         (legality_ctx.ep_dp > 1, "all_to_all_not_in_core"),
         (family_gap, "family_not_in_core"),
+        (has_active_break, "fusion_break"),
         (dtype_gap, "dtype_not_in_core"),
         (cache_dtype_gap, "kv_or_state_dtype_not_in_core"),
         (planner_bad, "planner_rejected"),
@@ -1405,6 +1585,15 @@ def _whole_step_break_reason(
         causes.append(f"layer_groups ({len(workload.layer_groups)} groups)")
     if profile.num_layers == 1:
         causes.append("single-layer model")
+    host_breaks = _host_table_break_layers(profile, workload)
+    ced_break = _has_ced_fusion_break(profile, workload)
+    if host_breaks:
+        layers_label = ",".join(str(layer_idx) for layer_idx in host_breaks)
+        causes.append(f"host-table break (layers=[{layers_label}])")
+    if ced_break:
+        causes.append(f"ced_boundary={profile.ced_boundary}")
+    if scope_context.has_fusion_break and not (host_breaks or ced_break):
+        causes.append("fusion break")
     if not causes:
         return "Whole-step fusion unavailable"
     return "Whole-step fusion bounded by " + ", ".join(causes)
@@ -1433,6 +1622,47 @@ def _compute_pass_token_counts(
     return max_vmem_tokens, num_vmem_splits, pass_tokens
 
 
+def _fused_scope_feasibility_reason(
+    scope: FusionScope,
+    scope_context: _ScopeContext,
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+) -> tuple[bool, str]:
+    """Return `(feasible, reason)` for multi-layer and whole-step fusion scopes."""
+    preset_groups = scope_context.num_layer_groups
+    breaks = active_fusion_break_layers(profile, workload)
+    effective_groups, _ = active_layer_groups(profile, workload, breaks)
+    if (
+        scope == "layer_group"
+        and preset_groups == 0
+        and workload.pp == 1
+        and scope_context.num_segments == 1
+    ):
+        return (
+            False,
+            "No layer grouping: needs layer_groups, pp > 1, segment_layers, "
+            "or a fusion break",
+        )
+    if (
+        scope == "layer_group"
+        and workload.pp > 1
+        and workload.layer_groups
+        and layer_groups_cross_pp_stages(
+            workload.layer_groups, profile.num_layers, workload.pp
+        )
+    ):
+        return False, "Layer groups cross pipeline-parallel stage boundary"
+    if (
+        scope == "layer_group"
+        and breaks
+        and layer_groups_cross_fusion_breaks(effective_groups, breaks)
+    ):
+        return False, "Layer groups cross active host-table or CED fusion break"
+    if scope == "whole_step" and scope_context.no_whole_step:
+        return False, _whole_step_break_reason(scope_context, profile, workload)
+    return True, "ok"
+
+
 def _scope_vmem_and_ops(
     scope: FusionScope,
     scope_context: _ScopeContext,
@@ -1443,22 +1673,10 @@ def _scope_vmem_and_ops(
     if scope == "per_op":
         return _per_op_vmem_budget(scope_context, profile)
 
-    feasible, reason = True, "ok"
+    feasible, reason = _fused_scope_feasibility_reason(
+        scope, scope_context, profile, workload
+    )
     preset_groups = scope_context.num_layer_groups
-    if (
-        scope == "layer_group"
-        and preset_groups == 0
-        and workload.pp == 1
-        and scope_context.num_segments == 1
-    ):
-        feasible = False
-        reason = (
-            "No layer grouping: needs layer_groups, pp > 1, segment_layers, "
-            "or a fusion break"
-        )
-    elif scope == "whole_step" and scope_context.no_whole_step:
-        feasible = False
-        reason = _whole_step_break_reason(scope_context, profile, workload)
     if (
         workload.moe_mode_explicit
         and workload.moe_mode == "grouped_in_hbm"

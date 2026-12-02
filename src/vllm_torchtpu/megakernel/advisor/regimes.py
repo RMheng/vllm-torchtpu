@@ -68,12 +68,14 @@ from .specs import (
     ParallelismRecommendation,
     Phase,
     RegimeEntry,
+    ScopeEstimate,
     WorkloadSpec,
     align_batch_to_dp,
     format_measurements_source,
     load_measurements,
     measurements_for_phase,
     measurements_for_workload,
+    validate_table_overrides_tuple,
 )
 from .verdict import advise, search_layer_groups
 from .vmem import (
@@ -116,11 +118,12 @@ class ParallelismSearchOptions:
     tp: int | None = None
     base_workload: WorkloadSpec | None = None
     execution: ExecutionMode | None = None
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] | None = None
     kv_page_size: int | None = None
     measurements: MeasurementsData | Mapping[str, object] | Path | str | None = None
 
     def _validate_override_fields(self) -> None:
-        """Validate execution mode and KV page size."""
+        """Validate execution mode, host-table HBM overrides, and KV page size."""
         allowed_execution_modes = get_args(ExecutionMode)
         if self.execution is not None and (
             type(self.execution) is not str
@@ -131,6 +134,11 @@ class ParallelismSearchOptions:
                 f"{list(allowed_execution_modes)}, got {self.execution!r}"
             )
             raise errors.MegakernelConfigError(msg)
+        if self.host_table_hbm_overrides is not None:
+            validate_table_overrides_tuple(
+                self.host_table_hbm_overrides,
+                "ParallelismSearchOptions.host_table_hbm_overrides",
+            )
         if self.kv_page_size is not None and (
             type(self.kv_page_size) is not int or self.kv_page_size < 1
         ):
@@ -354,6 +362,7 @@ def _build_parallelism_recommendation(
         source=source,
         layer_groups=layout.layer_groups,
         execution=layout.effective_execution,
+        host_table_hbm_overrides=layout.effective_host_table_hbm_overrides,
         spec_tokens=layout.spec_tokens,
     )
 
@@ -510,6 +519,11 @@ def _build_candidate_workload(
             base.kv_page_size if search.kv_page_size is None else search.kv_page_size
         ),
         execution=(base.execution if search.execution is None else search.execution),
+        host_table_hbm_overrides=(
+            base.host_table_hbm_overrides
+            if search.host_table_hbm_overrides is None
+            else search.host_table_hbm_overrides
+        ),
     )
 
 
@@ -738,6 +752,7 @@ def _layout_recommendation(
     effective_layout = replace(
         layout,
         execution=eval_workload.effective_execution,
+        host_table_hbm_overrides=eval_workload.effective_host_table_hbm_overrides,
     )
     return _build_parallelism_recommendation(
         effective_layout,
@@ -824,6 +839,11 @@ def _select_layouts_for_target(
             execution=(
                 base.execution if requested.execution is None else requested.execution
             ),
+            host_table_hbm_overrides=(
+                base.host_table_hbm_overrides
+                if requested.host_table_hbm_overrides is None
+                else requested.host_table_hbm_overrides
+            ),
         )
         return _SelectedLayouts(
             decode=_layout_recommendation(
@@ -845,6 +865,11 @@ def _select_layouts_for_target(
                     requested.execution
                     if requested.execution is not None
                     else base.execution
+                ),
+                host_table_hbm_overrides=(
+                    requested.host_table_hbm_overrides
+                    if requested.host_table_hbm_overrides is not None
+                    else base.host_table_hbm_overrides
                 ),
                 kv_page_size=(
                     base.kv_page_size
@@ -944,7 +969,7 @@ def _disagg_wire_payload_bytes(
         profile.linear_value_heads,
         profile.linear_key_heads,
         state_bytes,
-    )
+    ) + sum(table.state_bytes_per_request for table in profile.host_tables)
     return kv_wire, state_wire
 
 
@@ -1232,14 +1257,35 @@ def _evaluate_sweep_workloads(
             for scope_est in advisor_report.scopes
             if scope_est.scope == advisor_report.recommended_scope
         )
-        workload_dict = asdict(
+        sorted_overrides = (
+            None
+            if workload.host_table_hbm_overrides is None
+            else tuple(sorted(workload.host_table_hbm_overrides))
+        )
+        sorted_layout_overrides = tuple(
+            sorted(workload.layout_host_table_hbm_overrides)
+        )
+        raw_workload_dict = asdict(
             replace(
                 workload,
                 context=advisor_report.effective_context,
                 tiles=None,
+                host_table_hbm_overrides=sorted_overrides,
+                layout_host_table_hbm_overrides=sorted_layout_overrides,
             )
         )
-        workload_dict["layer_groups"] = list(workload.layer_groups)
+        raw_workload_dict["layer_groups"] = list(workload.layer_groups)
+        raw_workload_dict["host_table_hbm_overrides"] = (
+            None
+            if sorted_overrides is None
+            else [[name, resident] for name, resident in sorted_overrides]
+        )
+        raw_workload_dict["layout_host_table_hbm_overrides"] = [
+            [name, resident] for name, resident in sorted_layout_overrides
+        ]
+        workload_dict = {
+            key: raw_workload_dict[key] for key in sorted(raw_workload_dict)
+        }
         entries.append(
             RegimeEntry(
                 label=label,
@@ -1291,19 +1337,16 @@ def _evaluate_sweep_workloads(
     return entries, reports
 
 
-def _scope_by_name(report: AdvisorReport, scope_name: FusionScope) -> ScopeEstimate:
-    """Return the `ScopeEstimate` entry matching `scope_name` in `report`."""
-    return next(
-        scope_est for scope_est in report.scopes if scope_est.scope == scope_name
-    )
-
-
-def _reference_vmem_scope(decode_report: AdvisorReport) -> ScopeEstimate:
-    """Return `whole_step` when VMEM-feasible, else fall back to `single_layer`."""
-    whole_step_scope = _scope_by_name(decode_report, "whole_step")
-    if whole_step_scope.feasible:
-        return whole_step_scope
-    return _scope_by_name(decode_report, "single_layer")
+def _select_vmem_reference_scope(decode_report: AdvisorReport) -> ScopeEstimate:
+    """Return deepest feasible scope among whole_step, layer_group, single_layer."""
+    scopes = {
+        scope_estimate.scope: scope_estimate for scope_estimate in decode_report.scopes
+    }
+    if scopes["whole_step"].feasible:
+        return scopes["whole_step"]
+    if scopes["layer_group"].feasible:
+        return scopes["layer_group"]
+    return scopes["single_layer"]
 
 
 def _build_rule_two_guide(
@@ -1361,7 +1404,7 @@ def _build_rule_two_guide(
         )
     multipass_scopes = (
         "scope='single_layer' or 'layer_group'"
-        if layer_group_feasible
+        if layer_group_feasible and reference_scope != "layer_group"
         else "scope='single_layer'"
     )
     return (
@@ -1381,10 +1424,12 @@ def _build_tailoring_guide(
     base: WorkloadSpec,
 ) -> tuple[str, ...]:
     """Assemble the three-regime tailoring guidance rules for the sweep."""
-    whole_step_scope = _scope_by_name(decode_report, "whole_step")
-    single_layer_scope = _scope_by_name(decode_report, "single_layer")
-    layer_group_scope = _scope_by_name(decode_report, "layer_group")
-    reference_scope = _reference_vmem_scope(decode_report)
+    scopes = {
+        scope_estimate.scope: scope_estimate for scope_estimate in decode_report.scopes
+    }
+    single_layer_scope = scopes["single_layer"]
+    layer_group_scope = scopes["layer_group"]
+    reference_scope = _select_vmem_reference_scope(decode_report)
     max_tokens, ridge_tokens = (
         reference_scope.max_vmem_tokens,
         decode_report.ridge_tokens,
@@ -1392,7 +1437,7 @@ def _build_tailoring_guide(
     per_token_kib = vmem_parts["total_per_token_bytes"] / 1024
     core_limits_note = (
         " (currently outside_core_limits)"
-        if whole_step_scope.support != "within_core_limits"
+        if reference_scope.support != "within_core_limits"
         else ""
     )
     if profile.num_experts > 0:
@@ -1616,7 +1661,7 @@ def advise_regimes(
     )
     decode_report = reports[ref_idx]
     ref_workload = workloads[ref_idx][1]
-    reference_scope = _reference_vmem_scope(decode_report)
+    reference_scope = _select_vmem_reference_scope(decode_report)
     eff_tp_ref = effective_tp(ref_workload)
     ep_dp_ref = max(1, ref_workload.ep // gcd(ref_workload.ep, eff_tp_ref))
     if model_profile.num_moe_layers <= 0 or model_profile.num_experts <= 0:

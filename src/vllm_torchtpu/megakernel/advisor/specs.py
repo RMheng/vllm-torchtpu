@@ -51,6 +51,7 @@ from .constants import (
     ExecutionMode,
     FusionScope,
     GainBasis,
+    HostTableShardAxis,
     HyperConnectionKind,
     SparseAttnKind,
     SparseCacheReplication,
@@ -159,6 +160,8 @@ __all__ = [
     "ExecutionMode",
     "FusionScope",
     "GainBasis",
+    "HostTableBreakSpec",
+    "HostTableShardAxis",
     "HyperConnectionKind",
     "HyperConnectionSpec",
     "LayerGroupCandidate",
@@ -200,6 +203,7 @@ __all__ = [
     "opt_int_field",
     "opt_nullable_float_field",
     "optional_mapping",
+    "parse_host_table_hbm_overrides",
     "public_calibration_path",
     "reject_unknown_keys",
     "scalar_bool",
@@ -207,6 +211,7 @@ __all__ = [
     "scalar_int",
     "scalar_str",
     "scope_ui_status",
+    "validate_table_overrides_tuple",
     "workload_spec_from_mapping",
 ]
 
@@ -220,6 +225,60 @@ def _reject_nonfinite_json_constant(constant: str) -> object:
 def load_strict_json(raw_text: str) -> object:
     """Parse JSON strictly, rejecting `NaN`, `Infinity`, and `-Infinity`."""
     return json.loads(raw_text, parse_constant=_reject_nonfinite_json_constant)
+
+
+PAIR_LENGTH = 2
+
+
+def _append_host_table_override(
+    overrides_by_name: dict[str, bool],
+    raw_name: object,
+    raw_flag: object,
+    labels: tuple[str, str, str],
+) -> None:
+    """Validate one `(table_name, hbm_resident)` override and store it uniquely."""
+    name_label, flag_label, outer_label = labels
+    if type(raw_name) is not str or not raw_name.strip():
+        msg = f"{name_label} must be a non-empty string, got {raw_name!r}"
+        raise errors.MegakernelConfigError(msg)
+    table_name = raw_name.strip()
+    if table_name in overrides_by_name:
+        msg = f"Duplicate host table override for {table_name!r} in {outer_label}"
+        raise errors.MegakernelConfigError(msg)
+    overrides_by_name[table_name] = scalar_bool(raw_flag, flag_label)
+
+
+def parse_host_table_hbm_overrides(
+    raw_overrides: object, label: str = "host_table_hbm_overrides"
+) -> tuple[tuple[str, bool], ...]:
+    """Parse and validate `(table_name, hbm_resident)` override entries."""
+    if raw_overrides is None:
+        return ()
+    overrides_by_name: dict[str, bool] = {}
+    if (mapping := as_mapping(raw_overrides)) is not None:
+        for table_name, raw_resident_flag in mapping.items():
+            _append_host_table_override(
+                overrides_by_name,
+                table_name,
+                raw_resident_flag,
+                (f"{label} keys", f"{label}[{table_name!r}]", label),
+            )
+        return tuple(overrides_by_name.items())
+    if (entry_sequence := as_sequence(raw_overrides)) is not None:
+        for index, item in enumerate(entry_sequence):
+            pair = as_sequence(item)
+            if pair is None or len(pair) != PAIR_LENGTH:
+                msg = f"{label}[{index}] must be a (name, bool) pair, got {item!r}"
+                raise errors.MegakernelConfigError(msg)
+            _append_host_table_override(
+                overrides_by_name,
+                pair[0],
+                pair[1],
+                (f"{label}[{index}][0]", f"{label}[{index}][1]", label),
+            )
+        return tuple(overrides_by_name.items())
+    msg = f"{label} must be a mapping or sequence of (name, bool) pairs"
+    raise errors.MegakernelConfigError(msg)
 
 
 @dataclass(frozen=True)
@@ -359,6 +418,100 @@ class SparseAttnSpec:
     def has_csa_kv_source(self) -> bool:
         """Return whether CSA has at least one backing KV store."""
         return bool(self.kv_owners or self.has_separate_window)
+
+
+@dataclass(frozen=True)
+class HyperConnectionSpec:
+    """Multi-stream residual hyper-connection specification.
+
+    Covers low-rank projections (`lowrank`) and Sinkhorn
+    Manifold-Constrained Hyper-Connections (`mhc`).
+    """
+
+    kind: HyperConnectionKind
+    num_streams: int = 4
+    lowrank_dim: int = 0
+    sinkhorn_iters: int = 0
+    has_final_mixer: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate hyper-connection kind, stream count, and Sinkhorn parameters."""
+        allowed_kinds = get_args(HyperConnectionKind)
+        if type(self.kind) is not str or self.kind not in allowed_kinds:
+            msg = (
+                "HyperConnectionSpec.kind must be one of "
+                f"{list(allowed_kinds)}, got {self.kind!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_int(self.num_streams, "HyperConnectionSpec.num_streams", lo=1)
+        _checked_int(self.lowrank_dim, "HyperConnectionSpec.lowrank_dim", lo=0)
+        _checked_int(self.sinkhorn_iters, "HyperConnectionSpec.sinkhorn_iters", lo=0)
+        if self.kind == "lowrank" and self.lowrank_dim <= 0:
+            msg = (
+                "HyperConnectionSpec.lowrank_dim must be >= 1 for kind='lowrank', "
+                f"got {self.lowrank_dim}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        if self.kind == "mhc" and self.sinkhorn_iters <= 0:
+            msg = (
+                "HyperConnectionSpec.sinkhorn_iters must be >= 1 for kind='mhc', "
+                f"got {self.sinkhorn_iters}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        scalar_bool(self.has_final_mixer, "HyperConnectionSpec.has_final_mixer")
+
+
+@dataclass(frozen=True)
+class HostTableBreakSpec:
+    """Large host-offloaded or HBM-resident embedding lookup table specification."""
+
+    name: str
+    layers: tuple[int, ...]
+    table_bytes_total: int
+    h2d_bytes_per_token: float
+    hbm_resident: bool = False
+    shard_axis: HostTableShardAxis = "tp"
+    state_bytes_per_request: int = 0
+    dense_proj_params: int = 0
+    replicated_projection: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate host-table name, layer indices, byte counts, and shard axis."""
+        if type(self.name) is not str or not self.name.strip():
+            msg = f"HostTableBreakSpec.name must be non-empty, got {self.name!r}"
+            raise errors.MegakernelConfigError(msg)
+        if self.name != self.name.strip():
+            msg = (
+                "HostTableBreakSpec.name must not contain surrounding whitespace, "
+                f"got {self.name!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_nonneg_int_tuple(self.layers, "HostTableBreakSpec.layers")
+        _checked_int(
+            self.table_bytes_total, "HostTableBreakSpec.table_bytes_total", lo=0
+        )
+        _checked_float(
+            self.h2d_bytes_per_token, "HostTableBreakSpec.h2d_bytes_per_token", lo=0.0
+        )
+        scalar_bool(self.hbm_resident, "HostTableBreakSpec.hbm_resident")
+        allowed_axes = get_args(HostTableShardAxis)
+        if type(self.shard_axis) is not str or self.shard_axis not in allowed_axes:
+            msg = (
+                "HostTableBreakSpec.shard_axis must be one of "
+                f"{list(allowed_axes)}, got {self.shard_axis!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_int(
+            self.state_bytes_per_request,
+            "HostTableBreakSpec.state_bytes_per_request",
+            lo=0,
+        )
+        _checked_int(
+            self.dense_proj_params, "HostTableBreakSpec.dense_proj_params", lo=0
+        )
+        scalar_bool(
+            self.replicated_projection, "HostTableBreakSpec.replicated_projection"
+        )
 
 
 def as_mapping(val: object) -> Mapping[str, object] | None:
@@ -1362,45 +1515,35 @@ class EfficiencySpec:
             )
 
 
-@dataclass(frozen=True)
-class HyperConnectionSpec:
-    """Multi-stream residual hyper-connection specification.
-
-    Covers low-rank projections (`lowrank`) and Sinkhorn
-    Manifold-Constrained Hyper-Connections (`mhc`).
-    """
-
-    kind: HyperConnectionKind
-    num_streams: int = 4
-    lowrank_dim: int = 0
-    sinkhorn_iters: int = 0
-    has_final_mixer: bool = False
-
-    def __post_init__(self) -> None:
-        """Validate hyper-connection kind, stream count, and Sinkhorn parameters."""
-        allowed_kinds = get_args(HyperConnectionKind)
-        if type(self.kind) is not str or self.kind not in allowed_kinds:
+def validate_table_overrides_tuple(overrides: object, field_name: str) -> None:
+    """Validate `tuple[tuple[str, bool], ...]` host-table override pairs."""
+    if type(overrides) is not tuple:
+        msg = f"{field_name} must be a tuple"
+        raise errors.MegakernelConfigError(msg)
+    seen_names: set[str] = set()
+    for index, entry in enumerate(overrides):
+        if type(entry) is not tuple or len(entry) != PAIR_LENGTH:
+            msg = f"{field_name}[{index}] must be a (str, bool) tuple, got {entry!r}"
+            raise errors.MegakernelConfigError(msg)
+        table_name, is_hbm = entry
+        if type(table_name) is not str or not table_name.strip():
             msg = (
-                "HyperConnectionSpec.kind must be one of "
-                f"{list(allowed_kinds)}, got {self.kind!r}"
+                f"{field_name}[{index}][0] must be a non-empty string, "
+                f"got {table_name!r}"
             )
             raise errors.MegakernelConfigError(msg)
-        _checked_int(self.num_streams, "HyperConnectionSpec.num_streams", lo=1)
-        _checked_int(self.lowrank_dim, "HyperConnectionSpec.lowrank_dim", lo=0)
-        _checked_int(self.sinkhorn_iters, "HyperConnectionSpec.sinkhorn_iters", lo=0)
-        if self.kind == "lowrank" and self.lowrank_dim <= 0:
+        cleaned_name = table_name.strip()
+        if table_name != cleaned_name:
             msg = (
-                "HyperConnectionSpec.lowrank_dim must be >= 1 for kind='lowrank', "
-                f"got {self.lowrank_dim}"
+                f"{field_name}[{index}][0] must not contain surrounding whitespace, "
+                f"got {table_name!r}"
             )
             raise errors.MegakernelConfigError(msg)
-        if self.kind == "mhc" and self.sinkhorn_iters <= 0:
-            msg = (
-                "HyperConnectionSpec.sinkhorn_iters must be >= 1 for kind='mhc', "
-                f"got {self.sinkhorn_iters}"
-            )
+        if cleaned_name in seen_names:
+            msg = f"Duplicate host table override for {cleaned_name!r} in {field_name}"
             raise errors.MegakernelConfigError(msg)
-        scalar_bool(self.has_final_mixer, "HyperConnectionSpec.has_final_mixer")
+        seen_names.add(cleaned_name)
+        scalar_bool(is_hbm, f"{field_name}[{index}][1]")
 
 
 @dataclass(frozen=True)
@@ -1452,14 +1595,30 @@ class WorkloadSpec:
     latent_proj_tp: int = 0
     # Optional explicit step execution override (`None` inherits `layout_execution`).
     execution: ExecutionMode | None = None
+    # Optional explicit per-table HBM overrides (`None` inherits layout overrides;
+    # `()` explicitly clears layout overrides).
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] | None = None
     # Layout-level execution default set by `with_layout`.
     layout_execution: ExecutionMode = "full"
+    # Layout-level host-table HBM defaults set by `with_layout`.
+    layout_host_table_hbm_overrides: tuple[tuple[str, bool], ...] = ()
     kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE
 
     @property
     def effective_execution(self) -> ExecutionMode:
         """Return explicit user execution override if set, else layout default."""
         return self.execution if self.execution is not None else self.layout_execution
+
+    @property
+    def effective_host_table_hbm_overrides(self) -> tuple[tuple[str, bool], ...]:
+        """Return effective host-table HBM overrides merged over layout defaults."""
+        if self.host_table_hbm_overrides is None:
+            return tuple(sorted(self.layout_host_table_hbm_overrides))
+        if not self.host_table_hbm_overrides:
+            return ()
+        merged = dict(self.layout_host_table_hbm_overrides)
+        merged.update(self.host_table_hbm_overrides)
+        return tuple(sorted(merged.items()))
 
     def _validate_literals_and_bools(self) -> None:
         """Enforce exact string literals and strict boolean flags."""
@@ -1493,6 +1652,14 @@ class WorkloadSpec:
             "moe_mode_explicit",
         ):
             scalar_bool(getattr(self, name), f"WorkloadSpec.{name}")
+        if self.host_table_hbm_overrides is not None:
+            validate_table_overrides_tuple(
+                self.host_table_hbm_overrides, "WorkloadSpec.host_table_hbm_overrides"
+            )
+        validate_table_overrides_tuple(
+            self.layout_host_table_hbm_overrides,
+            "WorkloadSpec.layout_host_table_hbm_overrides",
+        )
 
     def __post_init__(self) -> None:
         """Enforce single-field literal, bool, integer, and finite float invariants."""
@@ -1605,6 +1772,7 @@ class WorkloadSpec:
             kv_split=kv_split,
             layer_groups=layer_groups,
             layout_execution=layout.execution,
+            layout_host_table_hbm_overrides=layout.host_table_hbm_overrides,
         )
 
 
@@ -1656,6 +1824,7 @@ class ScopeEstimate:
     ranking_metric: str = "step_bound_us"
     binding_unit: str = "hbm"
     vmem_dynamic_mib: float = 0.0
+    pcie_h2d_us: float = 0.0
     vmem_min_static_mib: float | None = field(default=None, repr=False)
 
 
@@ -1728,6 +1897,9 @@ class AdvisorReport:
     layout: str = ""
     step_floor_kind: StepFloorKind = "single"
     microbatches: int = 0
+    execution: ExecutionMode = "full"
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] = ()
+    host_table_summary: tuple[str, ...] = field(default=(), repr=False)
     measurements_source: str = field(default="", repr=False)
     eval_moe_mode: str = field(default="", repr=False)
 
@@ -1740,6 +1912,7 @@ class AdvisorReport:
         payload = asdict(self)
         payload.pop("measurements_source", None)
         payload.pop("eval_moe_mode", None)
+        payload.pop("host_table_summary", None)
         _strip_internal_scope_fields(payload)
         return payload
 
@@ -1782,6 +1955,7 @@ class LayerGroupSearchReport:
     gap_vs_listed_pct: float | None
     candidates: tuple[LayerGroupCandidate, ...]
     note: str
+    beats_per_op: bool = True
     measurements_source: str = field(default="", repr=False)
 
     def to_dict(self) -> dict[str, object]:
@@ -1832,6 +2006,7 @@ class ParallelismRecommendation:
     source: str = ""
     layer_groups: tuple[int, ...] = ()
     execution: ExecutionMode = "full"
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] = ()
     spec_tokens: int = 0
 
     def label(self) -> str:
@@ -2130,6 +2305,22 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
             get_args(ExecutionMode),
         ),
     )
+    raw_host_table_overrides = payload.get("host_table_hbm_overrides")
+    host_table_hbm_overrides = (
+        parse_host_table_hbm_overrides(
+            raw_host_table_overrides, "host_table_hbm_overrides"
+        )
+        if raw_host_table_overrides is not None
+        else defaults.host_table_hbm_overrides
+    )
+    raw_layout_table_overrides = payload.get("layout_host_table_hbm_overrides")
+    layout_host_table_hbm_overrides = (
+        parse_host_table_hbm_overrides(
+            raw_layout_table_overrides, "layout_host_table_hbm_overrides"
+        )
+        if raw_layout_table_overrides is not None
+        else defaults.layout_host_table_hbm_overrides
+    )
     return WorkloadSpec(
         phase=phase,
         batch=opt_int_field(payload, "batch", defaults.batch),
@@ -2211,6 +2402,8 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
             payload, "latent_proj_tp", defaults.latent_proj_tp
         ),
         execution=execution,
+        host_table_hbm_overrides=host_table_hbm_overrides,
         layout_execution=layout_execution,
+        layout_host_table_hbm_overrides=layout_host_table_hbm_overrides,
         kv_page_size=opt_int_field(payload, "kv_page_size", defaults.kv_page_size),
     )

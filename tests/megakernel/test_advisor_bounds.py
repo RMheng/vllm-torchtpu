@@ -34,6 +34,8 @@ from tests.megakernel.advisor_test_helpers import (
     ROUND_HALF_UNIT_WEIGHT_GB,
     UNBOUNDED_RATE,
     build_csa_shared_owner_profile,
+    build_engram_host_table,
+    build_host_table_profile,
     build_saturation_test_profiles,
     compute_decoder_param_count,
     load_hf_snapshot,
@@ -3952,6 +3954,7 @@ def _strip_non_homogeneous_primitives(
     )
     return dataclasses.replace(
         profile,
+        host_tables=(),
         ced_boundary=0,
         hyper_connection=hyper_connection,
         sparse_attn=sparse_attn,
@@ -4092,6 +4095,12 @@ def _build_synthetic_primitive_profile(profile_key: str) -> models.ModelProfile:
     """Return one synthetic non-homogeneous profile for primitive-stripping tests."""
     csa_profile, _ = build_csa_shared_owner_profile()
     _, (qsa_profile, _), (msa_profile, _) = build_saturation_test_profiles()
+    host_ced_profile = build_host_table_profile(
+        "synthetic-host-ced-scaling",
+        num_layers=12,
+        ced_boundary=6,
+        host_tables=(build_engram_host_table(),),
+    )
     hyper_conn_profile = models.finalize_model_profile(
         dataclasses.replace(
             qsa_profile,
@@ -4110,6 +4119,7 @@ def _build_synthetic_primitive_profile(profile_key: str) -> models.ModelProfile:
         "csa": csa_profile,
         "qsa": qsa_profile,
         "msa": msa_profile,
+        "host_ced": host_ced_profile,
         "hyper_conn": hyper_conn_profile,
     }
     return profiles[profile_key]
@@ -4117,7 +4127,7 @@ def _build_synthetic_primitive_profile(profile_key: str) -> models.ModelProfile:
 
 @pytest.mark.parametrize(
     "profile_key",
-    ["csa", "qsa", "msa", "hyper_conn"],
+    ["csa", "qsa", "msa", "host_ced", "hyper_conn"],
 )
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
 def test_strip_non_homogeneous_primitives_restores_linear_layer_scaling(
@@ -4128,6 +4138,7 @@ def test_strip_non_homogeneous_primitives_restores_linear_layer_scaling(
     default_chip = advisor.resolve_chip_spec("tpu7x")
     raw_profile = _build_synthetic_primitive_profile(profile_key)
     stripped = _strip_non_homogeneous_primitives(raw_profile)
+    assert stripped.host_tables == ()
     assert stripped.ced_boundary == 0
     if raw_profile.hyper_connection is not None:
         assert stripped.hyper_connection is not None

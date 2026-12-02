@@ -28,8 +28,11 @@ from vllm_torchtpu.megakernel.core import errors
 
 from .constants import (
     CHIP_ALIASES,
+    CHIPS_PER_HOST,
     CORE_LIMITS,
     DEFAULT_COLLECTIVE_LATENCY_US_BRACKET,
+    DEFAULT_PCIE_H2D_BW_BRACKET,
+    DEFAULT_PCIE_H2D_BW_BYTES_PER_S,
     DEFAULT_SOURCES_7X,
     DEFAULT_SOURCES_PUBLIC,
     FP4_WEIGHT_DTYPES,
@@ -97,6 +100,8 @@ class ChipSpec:
     collective_latency_us_bracket: tuple[float, float] = (1.0, 5.0)
     dcn_bw_gbps: float = 100.0
     dcn_bw_gbps_bracket: tuple[float, float] = (50.0, 200.0)
+    pcie_h2d_bw_bytes_per_s: float = DEFAULT_PCIE_H2D_BW_BYTES_PER_S
+    pcie_h2d_bw_bracket: tuple[float, float] = DEFAULT_PCIE_H2D_BW_BRACKET
     min_slice_cores: int = 1
     devices_per_chip: int = 1
     supports_megacore: bool = False
@@ -119,6 +124,11 @@ class ChipSpec:
         return float(
             self.vector_loads_per_cycle * self.vector_register_bytes * self.clock_hz
         )
+
+    @property
+    def cores_per_host(self) -> int:
+        """Derived TPU tensor cores per physical host."""
+        return CHIPS_PER_HOST * self.devices_per_chip * self.cores_per_device
 
     def peak_flops(self, dtype: str, act_dtype: str | None = None) -> float:
         """Return peak dense matrix FLOP/s for `dtype` and `act_dtype`."""
@@ -169,6 +179,7 @@ def _validate_chip_brackets(chip: ChipSpec) -> None:
     for field_name, bracket, strict_positive in (
         ("collective_latency_us_bracket", chip.collective_latency_us_bracket, False),
         ("dcn_bw_gbps_bracket", chip.dcn_bw_gbps_bracket, True),
+        ("pcie_h2d_bw_bracket", chip.pcie_h2d_bw_bracket, True),
     ):
         if (
             not isinstance(bracket, Sequence)
@@ -215,6 +226,7 @@ def _validate_chip_spec(chip: ChipSpec) -> None:
         ("ici_link_bw_bytes_per_s", chip.ici_link_bw_bytes_per_s, True),
         ("dcn_bw_gbps", chip.dcn_bw_gbps, True),
         ("vector_f32_ops_per_s", chip.vector_f32_ops_per_s, True),
+        ("pcie_h2d_bw_bytes_per_s", chip.pcie_h2d_bw_bytes_per_s, True),
         ("collective_latency_s", chip.collective_latency_s, False),
         ("clock_hz", chip.clock_hz, False),
     ):
@@ -236,6 +248,7 @@ class _BuiltinExtras(TypedDict):
     collective_latency_us_bracket: tuple[float, float]
     dcn_bw_gbps: float
     dcn_bw_gbps_bracket: tuple[float, float]
+    pcie_h2d_bw_bytes_per_s: float
     min_slice_cores: int
     topologies: Mapping[int, str]
     vmem_fit_headroom_bytes: NotRequired[int]
@@ -269,6 +282,7 @@ BUILTIN_CHIP_PARAMS: Mapping[
             "collective_latency_us_bracket": DEFAULT_COLLECTIVE_LATENCY_US_BRACKET,
             "dcn_bw_gbps": 100.0,
             "dcn_bw_gbps_bracket": (50.0, 200.0),
+            "pcie_h2d_bw_bytes_per_s": DEFAULT_PCIE_H2D_BW_BYTES_PER_S,
             "min_slice_cores": 8,
             "topologies": TPU7X_TOPOLOGIES,
             "vmem_fit_headroom_bytes": CORE_LIMITS.fit_vmem_headroom_mib << 20,
@@ -287,6 +301,7 @@ BUILTIN_CHIP_PARAMS: Mapping[
             "collective_latency_us_bracket": DEFAULT_COLLECTIVE_LATENCY_US_BRACKET,
             "dcn_bw_gbps": 100.0,
             "dcn_bw_gbps_bracket": (50.0, 200.0),
+            "pcie_h2d_bw_bytes_per_s": DEFAULT_PCIE_H2D_BW_BYTES_PER_S,
             "min_slice_cores": 1,
             "topologies": TPU6E_TOPOLOGIES,
         },

@@ -64,6 +64,7 @@ from vllm_torchtpu.megakernel.advisor.regimes import (
 from vllm_torchtpu.megakernel.advisor.roofline import (
     _build_scope_context,
     _ScopeContextBuilder,
+    _stage_per_op_io_rank,
 )
 from vllm_torchtpu.megakernel.core import errors
 
@@ -4143,7 +4144,9 @@ def _assert_tp_pp_mixed_kv_owners_pcp_ring(
             mixed_owners_no_kv_profile, tp_pp_pcp_workload, chip_spec
         )
     )
-    stage_plan = roofline.build_stage_plan(mixed_owners_profile, tp_pp_pcp_workload)
+    stage_plan = roofline.build_stage_plan(
+        mixed_owners_profile, tp_pp_pcp_workload, chip_spec
+    )
     local_layers = stage_plan.slowest_stage.num_layers
     local_kv_group_heads = math.ceil(tp_pp_kv_heads / tensor_parallel)
     stage0_owner_bytes_per_tok = per_rank_elems * 1.0 / per_rank_record_tokens
@@ -6518,6 +6521,41 @@ def _ring_hbm_diff_gb(
     )
 
 
+def _assert_pp2_ring_peak_hbm(
+    profile: models.ModelProfile,
+    pp2_workload: advisor.WorkloadSpec,
+    chip: specs.ChipSpec,
+    hbm_gb_rounding_bound: float,
+) -> None:
+    """Verify Stage 1 has zero ring HBM delta while PP=2 peak reports Stage 0 ring."""
+    assert profile.sparse_attn is not None
+    no_ring_profile = models.finalize_model_profile(
+        replace(
+            profile,
+            name=f"{profile.name}-no-ring",
+            sparse_attn=replace(profile.sparse_attn, kv_owner_ring_bytes_per_req=0),
+        )
+    )
+    plan = roofline.build_stage_plan(profile, pp2_workload, chip)
+    no_ring_plan = roofline.build_stage_plan(no_ring_profile, pp2_workload, chip)
+    s0_rank = _stage_per_op_io_rank(plan.stages[0], profile, pp2_workload, chip, plan)
+    s1_rank = _stage_per_op_io_rank(plan.stages[1], profile, pp2_workload, chip, plan)
+    s0_nr = _stage_per_op_io_rank(
+        no_ring_plan.stages[0], no_ring_profile, pp2_workload, chip, no_ring_plan
+    )
+    s1_nr = _stage_per_op_io_rank(
+        no_ring_plan.stages[1], no_ring_profile, pp2_workload, chip, no_ring_plan
+    )
+    assert (s1_rank[2] - s1_nr[2]) / BYTES_PER_GB == pytest.approx(
+        0.0, abs=hbm_gb_rounding_bound
+    )
+    expected_pp2_diff_gb = (s0_rank[2] - max(s0_nr[2], s1_nr[2])) / BYTES_PER_GB
+    assert expected_pp2_diff_gb > 0.0
+    assert _ring_hbm_diff_gb(profile, pp2_workload, chip) == pytest.approx(
+        expected_pp2_diff_gb, abs=hbm_gb_rounding_bound
+    )
+
+
 def test_csa_ring_buffer_mqa_multihead_and_sharding() -> None:
     """Verify CSA ring bytes distinguish MQA vs GQA and shard across TP, PCP, PP."""
     multihead_cfg = make_hf_config(
@@ -6570,9 +6608,9 @@ def test_csa_ring_buffer_mqa_multihead_and_sharding() -> None:
     assert _ring_hbm_diff_gb(
         multihead_profile, replace(base_w, tp=4, pcp=2), tpu7x
     ) == pytest.approx(expected_ring_gb / (4.0 * 2.0), abs=hbm_gb_rounding_bound)
-    assert _ring_hbm_diff_gb(
-        multihead_profile, replace(base_w, pp=2), tpu7x
-    ) == pytest.approx(0.0, abs=hbm_gb_rounding_bound)
+    _assert_pp2_ring_peak_hbm(
+        multihead_profile, replace(base_w, pp=2), tpu7x, hbm_gb_rounding_bound
+    )
 
     stage0_heavy_cfg = make_hf_config(
         "csa",
@@ -7447,7 +7485,7 @@ def _assert_ced_subchannel_strategy_and_pp_flops() -> None:
         )
         wl_pp2 = replace(wl_pp1, pp=2)
         ctx_pp1 = _build_scope_context(pp_profile, wl_pp1, mxu_chip)
-        pp2_plan = roofline.build_stage_plan(pp_profile, wl_pp2)
+        pp2_plan = roofline.build_stage_plan(pp_profile, wl_pp2, mxu_chip)
         pp2_stage_ctxs = [
             _ScopeContextBuilder(
                 pp_profile,
@@ -7579,8 +7617,8 @@ def _assert_csa_indexer_params_and_resident_owners() -> None:
         )
     )
     wl_pp2 = make_workload("decode", batch=4, tp=1, pp=2, context=4096)
-    plan_with = roofline.build_stage_plan(zero_local_user_profile, wl_pp2)
-    plan_without = roofline.build_stage_plan(no_idx_owner_profile, wl_pp2)
+    plan_with = roofline.build_stage_plan(zero_local_user_profile, wl_pp2, chip)
+    plan_without = roofline.build_stage_plan(no_idx_owner_profile, wl_pp2, chip)
     stage0_with = _ScopeContextBuilder(
         zero_local_user_profile,
         wl_pp2,
