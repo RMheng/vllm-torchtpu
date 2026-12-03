@@ -94,11 +94,13 @@ def manager(compile_mock):
 
 
 def test_initialization_compiles_encoder_forward(manager, compile_mock):
-    compile_mock.assert_called_once_with(
-        manager.model.encoder_cudagraph_forward,
-        backend="tpu",
-        fullgraph=True,
-        dynamic=False,
+    compile_mock.assert_called_once()
+    call_kwargs = compile_mock.call_args.kwargs
+    assert call_kwargs["fullgraph"] is True
+    assert call_kwargs["dynamic"] is False
+    assert call_kwargs["backend"].__name__ == "tpu_helper_mm_encoder_budget_forward"
+    compile_mock.return_value.assert_called_once_with(
+        manager.model.encoder_cudagraph_forward
     )
 
 
@@ -223,7 +225,7 @@ def test_exact_shape_replay_reuses_precompiled_dynamo_graph(monkeypatch):
     monkeypatch.setattr(
         mm.torch,
         "compile",
-        lambda fn, **kwargs: real_compile(fn, **{**kwargs, "backend": counter}),
+        lambda *args, **kwargs: real_compile(*args, **{**kwargs, "backend": counter}),
     )
     monkeypatch.setattr(mm, "synchronize_tensors", lambda *args, **kwargs: None)
     weight = torch.nn.Parameter(torch.ones(4, 2))
