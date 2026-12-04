@@ -196,6 +196,7 @@ from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
+from vllm_torchtpu.runner.kv_cache_dsv41 import DsV41BlockZeroOwner
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
     MMEncoderManager,
@@ -755,6 +756,7 @@ class TPUModelRunner(GPUModelRunner):
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
+    ds_v41_zero_owner: DsV41BlockZeroOwner | None = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -1272,6 +1274,7 @@ class TPUModelRunner(GPUModelRunner):
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        self.ds_v41_zero_owner: DsV41BlockZeroOwner | None = None
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
@@ -2632,6 +2635,16 @@ class TPUModelRunner(GPUModelRunner):
             return
         (pool,) = raws
         copy_mamba_state_rows(pool, src, dst, layout.num_pools, layout.split)
+
+    def _zero_block_ids(self, block_ids: list[int]) -> None:
+        if self.ds_v41_zero_owner is not None:
+            self.ds_v41_zero_owner.zero_blocks(
+                block_ids,
+                split=self._pool_block_split,
+                copy_blocks_fn=self._copy_mamba_state_blocks,
+            )
+            return
+        super()._zero_block_ids(block_ids)
 
     def is_unified_pool_used(self) -> bool:
         """Whether the attention-shaped unified KV block pool is active

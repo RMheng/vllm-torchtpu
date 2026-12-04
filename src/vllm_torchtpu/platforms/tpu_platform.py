@@ -1197,9 +1197,9 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if (
-            vllm_config.model_config is not None
-            and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
+        if vllm_config.model_config is not None and any(
+            arch in vllm_config.model_config.architectures
+            for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
         ):
             supported = ["BLHNC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
@@ -1797,8 +1797,12 @@ class TpuPlatform(Platform):
         from vllm_torchtpu.core.runner_slot_mamba import (
             register_runner_slot_mamba_spec,
         )
+        from vllm_torchtpu.core.zeroing_circular_buffer import (
+            register_zeroing_circular_buffer_spec,
+        )
 
         register_runner_slot_mamba_spec()
+        register_zeroing_circular_buffer_spec()
 
 
 def _get_exponential_token_paddings(
