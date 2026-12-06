@@ -26,6 +26,10 @@ if TYPE_CHECKING:
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 
+# PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
+# KV connector (host offload) could load as warm. Off by default.
+PAW_CONNECTOR_WARMTH_KEY = "paw_connector_warmth"
+
 
 def additional_config_bool(vllm_config: "VllmConfig | None", key: str) -> bool:
     """Returns `additional_config[key]` (default `False`); a non-bool raises."""
