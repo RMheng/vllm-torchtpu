@@ -4163,6 +4163,55 @@ def test_every_runtime_sampler_variant_is_precompiled(
     assert {(n, greedy[0]) for n in num_reqs_paddings} <= warmed, greedy
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_top_p_only_sampler_follows_the_shared_feature(monkeypatch, enabled):
+    """With `sampler_top_p_only` on, a step where no request sets top-k but
+    one sets top-p samples through the top-p-only graph, which the precompile
+    warms in every num_reqs bucket; every other step keeps its graph. Off,
+    neither the precompile nor any step uses that graph."""
+    from model_features_test_utils import turn_on
+
+    turn_on(monkeypatch, sampler_top_p_only=enabled)
+    calls = []
+    signature = inspect.signature(TPUModelRunner.sample_from_logits)
+
+    def sample_from_logits(*args, **kwargs):
+        call = signature.bind(None, *args, **kwargs)
+        call.apply_defaults()
+        arg = call.arguments
+        calls.append(
+            (
+                arg["logits"].shape[0],
+                arg["all_greedy"],
+                arg["topk_candidates"],
+                arg["apply_topk_topp"],
+                arg["apply_top_k"],
+            )
+        )
+        return torch.zeros((arg["logits"].shape[0], 1), dtype=torch.int32)
+
+    runner = _precompile_runner(lambda u, variant: None, num_reqs_paddings=(2, 4))
+    runner.sample_from_logits_func = sample_from_logits
+    TPUModelRunner._precompile_sample_from_logits(runner)
+    top_p_only = {(n, False, 0, True, False) for n in (2, 4)}
+    assert (top_p_only <= set(calls)) is enabled
+    assert all(c[4] for c in calls if c not in top_p_only)
+
+    for no_top_k, no_top_p, applies_top_k in (
+        (True, False, not enabled),  # top-p only
+        (True, True, True),  # top-k/top-p skipped: graph unchanged
+        (False, False, True),
+        (False, True, True),
+    ):
+        step = SimpleNamespace(
+            input_batch=SimpleNamespace(no_top_k=no_top_k, no_top_p=no_top_p)
+        )
+        step._sampler_applies_topk_topp = (
+            TPUModelRunner._sampler_applies_topk_topp.__get__(step)
+        )
+        assert TPUModelRunner._sampler_applies_top_k(step) is applies_top_k
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_skipping_topk_topp_is_exact_at_the_default_sampling_params(dtype):
     """At top_k == 0 and top_p == 1.0 (RL rollouts sample with top_k=-1 and
@@ -4258,6 +4307,7 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
             ),
             _sampler_topk_candidates=lambda start, end, grammar: 0,
             _sampler_applies_topk_topp=lambda: False,
+            _sampler_applies_top_k=lambda: True,
         )
         runner.input_batch.max_num_logprobs = max_logprobs
         runner.input_batch.all_greedy = False
@@ -4363,6 +4413,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         _build_padded_sampling_params=lambda start, end, logits: sampling_params,
         _sampler_topk_candidates=lambda start, end, grammar: 0,
         _sampler_applies_topk_topp=lambda: True,
+        _sampler_applies_top_k=lambda: True,
         sample_from_logits_func=fake_sample_from_logits,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
     )
@@ -4407,6 +4458,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
             _build_padded_sampling_params=lambda start, end, logits: sampling_params,
             _sampler_topk_candidates=lambda start, end, grammar: 0,
             _sampler_applies_topk_topp=lambda: True,
+            _sampler_applies_top_k=lambda: True,
             sample_from_logits_func=fake_sample_from_logits,
         )
         runner.input_batch.all_greedy = False
