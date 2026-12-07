@@ -35,6 +35,7 @@ from tests.megakernel.advisor_test_helpers import (
     build_preset_workload,
     build_saturation_test_profiles,
     compute_decoder_param_count,
+    json_scope_map,
     make_cache_owner,
     make_chip,
     make_hf_config,
@@ -44,6 +45,7 @@ from tests.megakernel.advisor_test_helpers import (
     measure_kv_context_delta_gb,
     register_synthetic_config,
     scope_map,
+    validate_workload,
     write_single_preset_json,
 )
 from vllm_torchtpu.megakernel import advisor
@@ -71,20 +73,6 @@ from vllm_torchtpu.megakernel.core import errors
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
-
-def _validate_workload(
-    profile: advisor.ModelProfile,
-    chip: specs.ChipSpec,
-    workload: advisor.WorkloadSpec,
-) -> tuple[str, ...]:
-    """Validate scalar budgets, sharding divisibility, and serving HBM pool fit."""
-    reasons, has_hard = vmem.collect_validation_reasons(profile, workload, chip)
-    if has_hard:
-        return tuple(reasons)
-    if advisor.advise(profile, workload, chip).hbm_pool_overflow:
-        reasons.append("hbm_pool_overflow")
-    return tuple(reasons)
 
 
 def _expected_hbm_us(total_bytes: float, chip_spec: specs.ChipSpec) -> float:
@@ -187,18 +175,6 @@ def _build_explicit_msa_owner_profile() -> models.ModelProfile:
             index_owners=msa_index_owners,
         ),
     )
-
-
-def _json_scope_map(report_mapping: dict[str, object]) -> dict[str, dict[str, object]]:
-    """Index serialized scope dictionaries in a CLI JSON report by scope name."""
-    raw_scopes = specs.as_sequence(report_mapping.get("scopes"))
-    assert raw_scopes is not None
-    indexed: dict[str, dict[str, object]] = {}
-    for entry in raw_scopes:
-        scope_dict = specs.as_mapping(entry)
-        assert scope_dict is not None
-        indexed[str(scope_dict["scope"])] = dict(scope_dict)
-    return indexed
 
 
 def test_csa_shared_owner_kv_conservation_and_family_classification() -> None:
@@ -391,13 +367,13 @@ def test_wide_dcp_pcp_tp_divisibility_validation() -> None:
     wide_pcp_workload = make_workload(
         "prefill", batch=1, isl=4096, tp=8, ep=8, pcp=2, dcp=16
     )
-    assert "dcp_not_dividing_tp" not in _validate_workload(
+    assert "dcp_not_dividing_tp" not in validate_workload(
         glm_profile, tpu7x, wide_pcp_workload
     )
     glm_report = advisor.advise(glm_profile, wide_pcp_workload, tpu7x)
     assert glm_report.scopes[0].feasible
     wide_pcp_ep16_workload = replace(wide_pcp_workload, ep=16)
-    assert _validate_workload(glm_profile, tpu7x, wide_pcp_ep16_workload) == ()
+    assert validate_workload(glm_profile, tpu7x, wide_pcp_ep16_workload) == ()
 
     tp_group_msa_profile = make_profile(
         "msa-tp-group-check",
@@ -412,7 +388,7 @@ def test_wide_dcp_pcp_tp_divisibility_validation() -> None:
     invalid_tp_group_workload = make_workload(
         "mixed", batch=1, isl=4096, context=4096, tp=8, ep=8, pcp=2, dcp=16
     )
-    assert "dcp_not_dividing_tp" in _validate_workload(
+    assert "dcp_not_dividing_tp" in validate_workload(
         tp_group_msa_profile, tpu7x, invalid_tp_group_workload
     )
     with pytest.raises(errors.MegakernelConfigError, match="dcp_not_dividing_tp"):
@@ -421,7 +397,7 @@ def test_wide_dcp_pcp_tp_divisibility_validation() -> None:
         "prefill", batch=1, isl=4096, tp=8, ep=8, pcp=2, dcp=16
     )
     assert (
-        _validate_workload(tp_group_msa_profile, tpu7x, prefill_inactive_dcp_workload)
+        validate_workload(tp_group_msa_profile, tpu7x, prefill_inactive_dcp_workload)
         == ()
     )
 
@@ -703,7 +679,7 @@ def test_cli_and_layout_execution_ced_boundary(
         )
         cli_payload = json.loads(capsys.readouterr().out)
         assert cli_payload["model"] == ced_model
-        ced_cli_results[execution_mode] = _json_scope_map(cli_payload)
+        ced_cli_results[execution_mode] = json_scope_map(cli_payload)
 
     tpu7x = advisor.resolve_chip_spec("tpu7x")
     ced_profile_loaded = models.resolve_model_profile(str(ced_config_path))

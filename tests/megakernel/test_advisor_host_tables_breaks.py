@@ -35,6 +35,7 @@ from tests.megakernel.advisor_test_helpers import (
     build_preset_workload,
     build_tp_flip_profiles,
     compute_decoder_param_count,
+    json_scope_map,
     make_chip,
     make_hf_config,
     make_profile,
@@ -122,18 +123,6 @@ SPEC_NONNEG_TUPLE_BUILDERS: dict[str, Callable[[tuple[int, ...]], object]] = {
 }
 
 CSA_HOST_LAYER_TEST_LAYERS = 8
-
-
-def _json_scope_map(report_mapping: dict[str, object]) -> dict[str, dict[str, object]]:
-    """Index serialized scope dictionaries in a CLI JSON report by scope name."""
-    raw_scopes = specs.as_sequence(report_mapping.get("scopes"))
-    assert raw_scopes is not None
-    indexed: dict[str, dict[str, object]] = {}
-    for entry in raw_scopes:
-        scope_dict = specs.as_mapping(entry)
-        assert scope_dict is not None
-        indexed[str(scope_dict["scope"])] = dict(scope_dict)
-    return indexed
 
 
 def test_fusion_break_blocks_whole_step_and_partitions_layer_groups() -> None:
@@ -404,7 +393,7 @@ def test_cli_execution_and_host_table_wiring(
         )
         cli_payload = json.loads(capsys.readouterr().out)
         assert cli_payload["model"] == ple_model
-        ple_cli_results[ple_hbm_flag] = _json_scope_map(cli_payload)
+        ple_cli_results[ple_hbm_flag] = json_scope_map(cli_payload)
 
     assert ple_cli_results["false"]["whole_step"]["feasible"] is False
     assert "fusion_break" in (

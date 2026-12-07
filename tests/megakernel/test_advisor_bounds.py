@@ -24,7 +24,7 @@ import math
 import pkgutil
 import types
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import pytest
 
@@ -41,6 +41,7 @@ from tests.megakernel.advisor_test_helpers import (
     load_hf_snapshot,
     minimal_valid_core_layout,
     scope_by_name,
+    validate_workload,
 )
 from tests.megakernel.core.megakernel_fakes import TINY_TILES
 from vllm_torchtpu.megakernel import advisor
@@ -70,40 +71,14 @@ _MIXED_PREFILL_PHASES = frozenset({"prefill", "mixed"})
 CASE_PHASES: tuple[specs.Phase, ...] = ("decode", "prefill", "verify", "mixed")
 
 
-def _validate_workload(
-    profile: advisor.ModelProfile | str | Mapping[str, object],
-    chip: advisor.ChipSpec | str,
-    workload: advisor.WorkloadSpec,
-) -> tuple[str, ...]:
-    """Validate scalar budgets, sharding divisibility, and serving HBM pool fit.
-
-    Returns:
-        Tuple of violation tags; empty when the workload fits hardware and HBM.
-    """
-    resolved_profile = advisor.resolve_model_profile(profile)
-    chip_spec = advisor.resolve_chip_spec(chip)
-    reasons, has_hard = vmem.collect_validation_reasons(
-        resolved_profile, workload, chip_spec
-    )
-    if has_hard:
-        return tuple(reasons)
-    scope_context = _build_scope_context(resolved_profile, workload, chip_spec)
-    if roofline.is_hbm_pool_overflow(
-        scope_context.hbm_used,
-        chip_spec.hbm_capacity_bytes,
-        workload.hbm_utilization_cap,
-    ):
-        reasons.append("hbm_pool_overflow")
-    return tuple(reasons)
-
-
 def _out_of_scope_params(
-    slug: str, profile: advisor.ModelProfile, raw_config: dict[str, object]
+    profile: advisor.ModelProfile, raw_config: dict[str, object]
 ) -> int:
     """Compute HuggingFace non-decoder parameter counts excluded from decoder scope.
 
     Returns:
-        Total parameter count in embeddings, LM head, vision tower, and MTP layers.
+        Total parameter count in embeddings, LM head, vision tower, PLE table,
+        and MTP layers.
     """
     cfg = raw_config.get("config", raw_config)
     assert isinstance(cfg, dict)
@@ -114,34 +89,152 @@ def _out_of_scope_params(
         cfg.get("tie_word_embeddings", text_config.get("tie_word_embeddings", False))
     )
     extra = vocab_size * profile.hidden_size * (1 if tied else 2)
-    if slug == "qwen3.5-397b" and isinstance(cfg.get("vision_config"), dict):
-        vc = cfg["vision_config"]
-        vh = int(vc["hidden_size"])
-        vi = int(vc["intermediate_size"])
-        vd = int(vc["depth"])
-        in_ch = int(vc.get("in_channels", 3))
-        pt = int(vc.get("temporal_patch_size", 2))
-        ps = int(vc.get("patch_size", 16))
-        sm = int(vc.get("spatial_merge_size", 2))
-        oh = int(vc.get("out_hidden_size", profile.hidden_size))
-        m_in = vh * sm * sm
-        extra += (
-            vd * (4 * vh * vh + 3 * vh * vi)
-            + vh * in_ch * pt * ps * ps
-            + m_in * m_in
-            + m_in * oh
+    vision_config = cfg.get("vision_config")
+    if isinstance(vision_config, dict) and str(vision_config.get("model_type", "")) in (
+        "qwen3_5_moe",
+        "qwen4_exp",
+        "deepseek_v41_vision",
+        "clip_vision_model",
+    ):
+        vision_hidden = int(vision_config["hidden_size"])
+        vision_inter = int(vision_config["intermediate_size"])
+        vision_depth = int(
+            vision_config.get("depth") or vision_config.get("num_hidden_layers") or 0
         )
+        in_ch = int(
+            vision_config.get("in_channels", vision_config.get("num_channels", 3))
+        )
+        vision_model_type = str(vision_config.get("model_type", ""))
+        is_deepseek_vision = vision_model_type == "deepseek_v41_vision"
+        is_clip_vision = vision_model_type == "clip_vision_model"
+        mlp_matrices = (
+            2 if str(vision_config.get("hidden_act", "")).lower() == "gelu" else 3
+        )
+        temporal_patch_size = int(
+            vision_config.get(
+                "temporal_patch_size",
+                1 if (is_deepseek_vision or is_clip_vision) else 2,
+            )
+        )
+        patch_size = int(vision_config.get("patch_size", 16))
+        extra += (
+            vision_depth
+            * (
+                4 * vision_hidden * vision_hidden
+                + mlp_matrices * vision_hidden * vision_inter
+            )
+            + vision_hidden * in_ch * temporal_patch_size * patch_size * patch_size
+        )
+        if is_deepseek_vision:
+            downsample_ratio = int(vision_config.get("downsample_ratio", 1))
+            extra += (
+                vision_hidden
+                * downsample_ratio
+                * downsample_ratio
+                * profile.hidden_size
+            )
+        elif is_clip_vision:
+            # projection_dim and top-level projector_hidden_size both equal 6144
+            # on MiniMax-M3.1-Flash; projector modules sum:
+            # 1) visual_projection linear: vision_hidden * proj_dim
+            # 2) paired patch_merge MLP (spatial_merge_size^2 * temporal_patch_size
+            #    * vision_hidden merged tokens -> proj_dim gate/up):
+            #    2 * merge_in * proj_dim
+            # 3) two-stage multimodal adapter into text hidden_size:
+            #    2 * proj_dim * hidden_size
+            proj_dim = int(
+                vision_config.get("projection_dim")
+                or cfg.get("projector_hidden_size")
+                or profile.hidden_size
+            )
+            compression_cfg = vision_config.get("img_token_compression_config")
+            spatial_merge = (
+                int(compression_cfg.get("spatial_merge_size", 1))
+                if isinstance(compression_cfg, dict)
+                else 1
+            )
+            temporal_merge = (
+                int(compression_cfg.get("temporal_patch_size", 1))
+                if isinstance(compression_cfg, dict)
+                else 1
+            )
+            merge_in = vision_hidden * spatial_merge * spatial_merge * temporal_merge
+            extra += (
+                vision_hidden * proj_dim
+                + 2 * merge_in * proj_dim
+                + 2 * proj_dim * profile.hidden_size
+            )
+        else:
+            spatial_merge_size = int(vision_config.get("spatial_merge_size", 2))
+            vision_out_hidden = int(
+                vision_config.get("out_hidden_size", profile.hidden_size)
+            )
+            m_in = vision_hidden * spatial_merge_size * spatial_merge_size
+            extra += m_in * m_in + m_in * vision_out_hidden
+    ple_layer_ids = text_config.get("ple_layer_ids")
+    if isinstance(ple_layer_ids, list) and ple_layer_ids:
+        ple_embed_dim = int(text_config.get("ple_embed_dim") or profile.hidden_size)
+        extra += models.compute_ple_table_bytes(
+            text_config, len(ple_layer_ids), ple_embed_dim
+        )
+    engram_counts = text_config.get("engram_num_embeddings")
+    engram_head_dim = int(text_config.get("engram_head_dim") or 0)
+    if isinstance(engram_counts, list) and engram_head_dim > 0:
+        extra += sum(int(value) for value in engram_counts) * engram_head_dim
     mtp_layers = int(
         text_config.get("mtp_num_hidden_layers")
         or text_config.get("num_nextn_predict_layers")
         or 0
     )
     if mtp_layers:
-        per_layer_dec = compute_decoder_param_count(profile) / profile.num_layers
+        dspark_experts = int(text_config.get("dspark_n_routed_experts") or 0)
+        mtp_profile = (
+            dataclasses.replace(profile, num_experts=dspark_experts, host_tables=())
+            if dspark_experts > 0
+            else profile
+        )
+        per_layer_dec = (
+            compute_decoder_param_count(mtp_profile) / mtp_profile.num_layers
+        )
         extra += round(
             mtp_layers * (per_layer_dec + 2 * profile.hidden_size * profile.hidden_size)
         )
     return extra
+
+
+def _expected_minimax_vision_and_projector_params(
+    profile: advisor.ModelProfile, raw_config: dict[str, object]
+) -> int:
+    """Derive MiniMax CLIP vision tower plus patch-merge projector parameters."""
+    cfg = raw_config["config"]
+    assert isinstance(cfg, dict)
+    vision_cfg = cfg["vision_config"]
+    assert isinstance(vision_cfg, dict)
+    vision_hidden = int(vision_cfg["hidden_size"])
+    vision_inter = int(vision_cfg["intermediate_size"])
+    vision_layers = int(vision_cfg["num_hidden_layers"])
+    patch_size = int(vision_cfg["patch_size"])
+    in_channels = int(vision_cfg["num_channels"])
+    vision_backbone = (
+        vision_layers
+        * (4 * vision_hidden * vision_hidden + 2 * vision_hidden * vision_inter)
+        + vision_hidden * in_channels * patch_size * patch_size
+    )
+    proj_dim = int(vision_cfg["projection_dim"])
+    assert proj_dim == int(cfg["projector_hidden_size"])
+    compression_cfg = vision_cfg["img_token_compression_config"]
+    assert isinstance(compression_cfg, dict)
+    merge_in = (
+        vision_hidden
+        * int(compression_cfg["spatial_merge_size"]) ** 2
+        * int(compression_cfg["temporal_patch_size"])
+    )
+    projector_params = (
+        vision_hidden * proj_dim
+        + 2 * merge_in * proj_dim
+        + 2 * proj_dim * profile.hidden_size
+    )
+    return vision_backbone + projector_params
 
 
 def test_hub_safetensors_param_closure_oracle() -> None:
@@ -150,19 +243,30 @@ def test_hub_safetensors_param_closure_oracle() -> None:
         (ADVISOR_DATA_DIR / "hub_param_totals.json").read_text(encoding="utf-8")
     )
     max_rel_err = 0.001
+    max_minimax_rel_err = 1e-4
     for slug in sorted(advisor.MODEL_PRESETS):
         profile = advisor.resolve_model_profile(slug)
         raw_config = load_hf_snapshot(slug)
         decoder_params = compute_decoder_param_count(profile)
-        predicted_total = decoder_params + _out_of_scope_params(
-            slug, profile, raw_config
-        )
+        out_of_scope = _out_of_scope_params(profile, raw_config)
+        predicted_total = decoder_params + out_of_scope
         safetensors_total = int(hub_data["models"][slug]["safetensors_total"])
         rel_err = abs(predicted_total - safetensors_total) / safetensors_total
         assert rel_err < max_rel_err, (
             f"{slug}: decoder={decoder_params}, total={predicted_total}, "
             f"hub={safetensors_total}, rel_err={rel_err:.6f}"
         )
+        if slug == "minimax-m3.1-flash":
+            cfg_obj = raw_config["config"]
+            assert isinstance(cfg_obj, dict)
+            text_obj = cfg_obj["text_config"]
+            assert isinstance(text_obj, dict)
+            embed_lm_head_params = 2 * int(text_obj["vocab_size"]) * profile.hidden_size
+            actual_vision_and_projector = out_of_scope - embed_lm_head_params
+            assert actual_vision_and_projector == (
+                _expected_minimax_vision_and_projector_params(profile, raw_config)
+            )
+            assert rel_err < max_minimax_rel_err
 
 
 def _single_layer_profile(
@@ -1522,13 +1626,13 @@ def test_physical_config_rejects_undersized_slice_and_invalid_combos() -> None:
     cv6e = advisor.resolve_chip_spec("v6e")
 
     dense_small, _ = _single_layer_profile("dense_mlp")
-    assert _validate_workload(
+    assert validate_workload(
         dense_small,
         c7x,
         advisor.WorkloadSpec(phase="decode", batch=4, dp=1, tp=4, ep=1),
     ) == ("slice_topology_unsupported",)
     assert set(
-        _validate_workload(
+        validate_workload(
             q35, c7x, advisor.WorkloadSpec(phase="decode", batch=4, dp=1, tp=4, ep=4)
         )
     ) == {"slice_topology_unsupported", "hbm_pool_overflow"}
@@ -1536,9 +1640,9 @@ def test_physical_config_rejects_undersized_slice_and_invalid_combos() -> None:
     bad_batch_wl = advisor.WorkloadSpec(phase="decode", batch=4, dp=8, tp=8)
     with pytest.raises(MegakernelConfigError):
         vmem.validate_advise_inputs(q35, bad_batch_wl, c7x)
-    assert "batch_not_divisible_by_dp" in _validate_workload(q35, c7x, bad_batch_wl)
+    assert "batch_not_divisible_by_dp" in validate_workload(q35, c7x, bad_batch_wl)
 
-    reasons_v6e = _validate_workload(q35, cv6e, advisor.WorkloadSpec(tp=8, batch=4))
+    reasons_v6e = validate_workload(q35, cv6e, advisor.WorkloadSpec(tp=8, batch=4))
     assert "hbm_pool_overflow" in reasons_v6e
 
 
@@ -1572,19 +1676,19 @@ def test_gdn_linear_head_divisibility_reasons() -> None:
         base_prof, linear_value_heads=18, linear_key_heads=16
     )
     wl_tp16 = advisor.WorkloadSpec(phase="decode", batch=1, tp=16)
-    reasons_v = _validate_workload(bad_v_prof, c7x, wl_tp16)
+    reasons_v = validate_workload(bad_v_prof, c7x, wl_tp16)
     assert "linear_v_heads_not_divisible_by_tp" in reasons_v
 
     bad_k_prof = dataclasses.replace(
         base_prof, linear_value_heads=16, linear_key_heads=12
     )
-    reasons_k = _validate_workload(bad_k_prof, c7x, wl_tp16)
+    reasons_k = validate_workload(bad_k_prof, c7x, wl_tp16)
     assert "linear_k_heads_not_divisible_by_tp" in reasons_k
 
     rep_prof = dataclasses.replace(
         base_prof, linear_value_heads=128, linear_key_heads=16
     )
-    reasons_rep = _validate_workload(
+    reasons_rep = validate_workload(
         rep_prof, c7x, advisor.WorkloadSpec(phase="decode", batch=1, tp=32)
     )
     assert "linear_v_heads_not_divisible_by_tp" not in reasons_rep
@@ -1744,7 +1848,7 @@ def test_core_legality_gates(model_slug: str) -> None:
         or (profile.linear_key_heads % 32 == 0 and profile.linear_value_heads % 32 == 0)
     ):
         bad_rank_wl = advisor.WorkloadSpec(phase="decode", batch=1, tp=32, ep=1)
-        if not _validate_workload(ok_profile, "tpu7x", bad_rank_wl):
+        if not validate_workload(ok_profile, "tpu7x", bad_rank_wl):
             bad_rank_whole = scope_by_name(
                 advisor.evaluate_scopes(ok_profile, bad_rank_wl, "tpu7x"),
                 "whole_step",
@@ -1851,11 +1955,11 @@ def test_validate_workload_names_row_limit_below_one_request() -> None:
         ep=8,
         max_rows_per_call=rows_per_req - 1,
     )
-    assert _validate_workload("qwen3.5-397b", "tpu7x", workload) == (
+    assert validate_workload("qwen3.5-397b", "tpu7x", workload) == (
         "row_limit_below_request",
     )
     one_req = dataclasses.replace(workload, max_rows_per_call=rows_per_req)
-    assert _validate_workload("qwen3.5-397b", "tpu7x", one_req) == ()
+    assert validate_workload("qwen3.5-397b", "tpu7x", one_req) == ()
 
 
 def test_rows_above_default_buckets_flagged() -> None:
@@ -3119,7 +3223,7 @@ def test_pcp_sharding_kv_scaling_and_attention_conservation() -> None:
         phase="prefill", batch=1, isl=4096, tp=32, ep=32, pcp=1
     )
     wl_pcp32 = dataclasses.replace(wl_pcp1, pcp=32)
-    assert "hbm_pool_overflow" not in _validate_workload(k3, chip, wl_pcp32)
+    assert "hbm_pool_overflow" not in validate_workload(k3, chip, wl_pcp32)
     k3_c1 = scope_by_name(advisor.evaluate_scopes(k3, wl_pcp1, chip), "per_op")
     k3_c32 = scope_by_name(advisor.evaluate_scopes(k3, wl_pcp32, chip), "per_op")
     assert _non_weight_hbm_us(k3_c32, chip) * 32.0 == pytest.approx(
@@ -3227,8 +3331,17 @@ def test_tiled_fused_scope_attributes_collectives_and_binding_unit(
     assert expected_floor == pytest.approx(
         whole.roof_floor_us, abs=_REPORT_ROUND_TOL_US
     )
-    if whole.comm_us > max(whole.hbm_us, whole.chain_us):
-        assert whole.binding_unit == "comm"
+    slow_ici_chip = dataclasses.replace(
+        advisor.resolve_chip_spec("tpu7x"),
+        ici_egress_bw_bytes_per_s=1e9,
+        ici_link_bw_bytes_per_s=1e9,
+        collective_latency_s=1e-4,
+    )
+    slow_whole = scope_by_name(
+        advisor.evaluate_scopes(model_slug, workload, slow_ici_chip), "whole_step"
+    )
+    assert slow_whole.comm_us > max(slow_whole.hbm_us, slow_whole.chain_us)
+    assert slow_whole.binding_unit == "comm"
 
 
 def test_glm52_dsa_prefill_continuous_across_topk_and_blocked() -> None:
@@ -3492,7 +3605,7 @@ def test_validate_workload_and_advise_inputs_agree_on_bounds(
     """Verify _validate_workload and validate_advise_inputs reject invalid budgets."""
     q35 = advisor.resolve_model_profile("qwen3.5-397b")
     chip = advisor.resolve_chip_spec("tpu7x")
-    assert _validate_workload(q35, chip, workload)
+    assert validate_workload(q35, chip, workload)
     with pytest.raises(MegakernelConfigError):
         vmem.validate_advise_inputs(q35, workload, chip)
 
@@ -3518,7 +3631,7 @@ def test_pcp_dcp_coupling_and_chunked_prefill_kv_reads() -> None:
     bad_wl = advisor.WorkloadSpec(
         phase="prefill", batch=1, isl=1024, tp=1, ep=1, dcp=4, pcp=4
     )
-    assert _validate_workload(q35, chip, bad_wl)
+    assert validate_workload(q35, chip, bad_wl)
     with pytest.raises(MegakernelConfigError):
         vmem.validate_advise_inputs(q35, bad_wl, chip)
 
@@ -4621,3 +4734,197 @@ def test_pipeline_stage_totals_assign_final_hc_mixer_only_to_last_stage() -> Non
         pp2_totals_final.e2e_bound_us - pp2_totals_plain.e2e_bound_us
         == pytest.approx(pp1_delta_us, abs=4.0 * ROUND_HALF_UNIT_US)
     )
+
+
+_IDENTITY_OVERRIDE_ROLES: tuple[str, ...] = (
+    "weight_dtype",
+    "expert_dtype",
+    "act_dtype",
+    "expert_act_dtype",
+    "kv_dtype",
+    "state_dtype",
+    "all_flags",
+)
+_SINGLE_DTYPE_OVERRIDE_ROLES: tuple[str, ...] = (
+    "weight_dtype",
+    "expert_dtype",
+    "act_dtype",
+    "kv_dtype",
+    "state_dtype",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _PresetBaselineBundle:
+    """Cached baseline profile, workload, chip, and serialized advise outputs."""
+
+    profile: models.ModelProfile
+    workload: specs.WorkloadSpec
+    chip: advisor.ChipSpec
+    report_json: str
+    summary_text: str
+
+
+def _dtype_overrides_from_mapping(
+    overrides: dict[str, str],
+) -> models.DtypeOverrides:
+    """Build a typed `DtypeOverrides` dict from string override flags."""
+    return models.DtypeOverrides(
+        weight_dtype=overrides.get("weight_dtype"),
+        expert_dtype=overrides.get("expert_dtype"),
+        act_dtype=overrides.get("act_dtype"),
+        expert_act_dtype=overrides.get("expert_act_dtype"),
+        kv_dtype=overrides.get("kv_dtype"),
+        state_dtype=overrides.get("state_dtype"),
+    )
+
+
+def _toggled_override_value(base_profile: models.ModelProfile, flag_name: str) -> str:
+    """Return a distinct supported dtype for single-flag cross-role isolation."""
+    cur_weight = base_profile.weight_dtype.strip().lower()
+    cur_expert = (base_profile.expert_dtype or cur_weight).strip().lower()
+    cur_act = base_profile.act_dtype.strip().lower()
+    cur_kv = base_profile.kv_dtype.strip().lower()
+    cur_state = base_profile.state_dtype.strip().lower()
+    toggles = {
+        "weight_dtype": "bf16" if cur_weight != "bf16" else "fp8",
+        "expert_dtype": "bf16" if cur_expert != "bf16" else "fp8",
+        "act_dtype": "bf16" if cur_act != "bf16" else "fp8",
+        "kv_dtype": "bf16" if cur_kv != "bf16" else "fp8",
+        "state_dtype": "fp32" if cur_state != "fp32" else "bf16",
+    }
+    return toggles[flag_name]
+
+
+@pytest.fixture(scope="module")
+def preset_baseline_bundles() -> dict[str, _PresetBaselineBundle]:
+    """Compute one cached baseline advise report per shipped preset."""
+    chip = advisor.resolve_chip_spec("tpu7x")
+    bundles: dict[str, _PresetBaselineBundle] = {}
+    for slug in sorted(advisor.MODEL_PRESETS):
+        profile = models.resolve_model_profile(slug)
+        decode_layout = models.DEPLOYMENT_PRESETS[slug].decode
+        workload = specs.WorkloadSpec(
+            phase="decode",
+            batch=16,
+            context=4096,
+        ).with_layout(decode_layout)
+        report = advisor.advise(profile, workload, chip)
+        bundles[slug] = _PresetBaselineBundle(
+            profile=profile,
+            workload=workload,
+            chip=chip,
+            report_json=json.dumps(report.to_dict(), sort_keys=True),
+            summary_text=advisor.format_advisor_summary(report),
+        )
+    return bundles
+
+
+@pytest.mark.parametrize("preset_slug", sorted(advisor.MODEL_PRESETS))
+@pytest.mark.parametrize("override_role", _IDENTITY_OVERRIDE_ROLES)
+def test_six_presets_every_dtype_identity_override_invariance(
+    preset_slug: str,
+    override_role: str,
+    preset_baseline_bundles: dict[str, _PresetBaselineBundle],
+) -> None:
+    """Verify setting dtype overrides to a preset's current values is invariant."""
+    bundle = preset_baseline_bundles[preset_slug]
+    base_profile = bundle.profile
+    current_values: dict[str, str] = {
+        "weight_dtype": base_profile.weight_dtype.strip().lower(),
+        "expert_dtype": (base_profile.expert_dtype or base_profile.weight_dtype)
+        .strip()
+        .lower(),
+        "act_dtype": base_profile.act_dtype.strip().lower(),
+        "kv_dtype": base_profile.kv_dtype.strip().lower(),
+        "state_dtype": base_profile.state_dtype.strip().lower(),
+    }
+    if base_profile.expert_act_dtype:
+        current_values["expert_act_dtype"] = (
+            base_profile.expert_act_dtype.strip().lower()
+        )
+    overrides: dict[str, str] = (
+        dict(current_values)
+        if override_role == "all_flags"
+        else (
+            {override_role: current_values[override_role]}
+            if override_role in current_values
+            else {}
+        )
+    )
+    typed_overrides = _dtype_overrides_from_mapping(overrides)
+    resolved_via_slug = models.resolve_model_profile(
+        preset_slug,
+        **typed_overrides,
+    )
+    resolved_via_fn = models.resolve_precision(base_profile, typed_overrides)
+    assert resolved_via_slug == base_profile
+    assert resolved_via_fn == base_profile
+    report = advisor.advise(resolved_via_slug, bundle.workload, bundle.chip)
+    assert json.dumps(report.to_dict(), sort_keys=True) == bundle.report_json
+    assert advisor.format_advisor_summary(report) == bundle.summary_text
+
+
+@pytest.mark.parametrize("preset_slug", sorted(advisor.MODEL_PRESETS))
+@pytest.mark.parametrize("flag_name", _SINGLE_DTYPE_OVERRIDE_ROLES)
+def test_six_presets_single_dtype_flag_cross_role_isolation(
+    preset_slug: str,
+    flag_name: str,
+    preset_baseline_bundles: dict[str, _PresetBaselineBundle],
+) -> None:
+    """Verify toggling one dtype flag alters only its owned roles across presets."""
+    bundle = preset_baseline_bundles[preset_slug]
+    base_profile = bundle.profile
+    cur_weight = base_profile.weight_dtype.strip().lower()
+    cur_expert = (base_profile.expert_dtype or cur_weight).strip().lower()
+    distinct_expert = bool(base_profile.expert_dtype and cur_expert != cur_weight)
+    new_val = _toggled_override_value(base_profile, flag_name)
+    typed_overrides = _dtype_overrides_from_mapping({flag_name: new_val})
+    updated = models.resolve_model_profile(preset_slug, **typed_overrides)
+
+    expected_weight = new_val if flag_name == "weight_dtype" else cur_weight
+    expected_expert = (
+        new_val
+        if flag_name == "expert_dtype"
+        or (flag_name == "weight_dtype" and not distinct_expert)
+        else cur_expert
+    )
+    expected_weight_block_k = (
+        constants.CANONICAL_WEIGHT_BLOCK_K[expected_weight]
+        if expected_weight != cur_weight
+        else base_profile.weight_block_k
+    )
+    expected_expert_block_k = (
+        models.CANONICAL_EXPERT_BLOCK_K_BY_DTYPE[expected_expert]
+        if expected_expert != cur_expert
+        else base_profile.expert_weight_block_k
+    )
+    expected_act = (
+        new_val if flag_name == "act_dtype" else base_profile.act_dtype.strip().lower()
+    )
+    expected_expert_act = (
+        ""
+        if flag_name == "act_dtype"
+        or expected_expert not in models.QUANT_SUB_8BIT_WEIGHT_DTYPES
+        else base_profile.expert_act_dtype.strip().lower()
+    )
+    expected_kv = (
+        new_val if flag_name == "kv_dtype" else base_profile.kv_dtype.strip().lower()
+    )
+    expected_state = (
+        new_val
+        if flag_name == "state_dtype"
+        else base_profile.state_dtype.strip().lower()
+    )
+
+    assert updated.weight_dtype == expected_weight
+    assert updated.weight_block_k == expected_weight_block_k
+    assert updated.expert_dtype == expected_expert
+    assert updated.expert_weight_block_k == expected_expert_block_k
+    assert updated.act_dtype == expected_act
+    assert updated.expert_act_dtype == expected_expert_act
+    assert updated.kv_dtype == expected_kv
+    assert updated.state_dtype == expected_state
+    assert flag_name in updated.dtype_source
+    report = advisor.advise(updated, bundle.workload, bundle.chip)
+    assert len(report.scopes) == len(get_args(specs.FusionScope))

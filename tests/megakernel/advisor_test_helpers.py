@@ -22,14 +22,24 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
 from vllm_torchtpu.megakernel import advisor
-from vllm_torchtpu.megakernel.advisor import constants, models, specs, verdict
+from vllm_torchtpu.megakernel.advisor import (
+    constants,
+    models,
+    roofline,
+    specs,
+    verdict,
+    vmem,
+)
 from vllm_torchtpu.megakernel.advisor.roofline import (
+    _build_scope_context,
     _compute_layer_parts,
     _count_local_indexer_layers,
     _sparse_indexer_proj_params,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import pytest
 
 DEFAULT_MAX_CORE_RANK = max(constants.CORE_LIMITS.verified_ranks)
@@ -1053,3 +1063,40 @@ def build_tp_flip_profiles() -> tuple[models.ModelProfile, models.ModelProfile]:
         kv_dtype="turboquant_4bit_nc",
     )
     return table_profile, kv_profile
+
+
+def json_scope_map(
+    report_mapping: Mapping[str, object],
+) -> dict[str, dict[str, object]]:
+    """Index serialized scope dictionaries in a CLI or seed JSON report by name."""
+    raw_scopes = specs.as_sequence(report_mapping.get("scopes"))
+    assert raw_scopes is not None
+    indexed: dict[str, dict[str, object]] = {}
+    for entry in raw_scopes:
+        scope_dict = specs.as_mapping(entry)
+        assert scope_dict is not None
+        indexed[str(scope_dict["scope"])] = dict(scope_dict)
+    return indexed
+
+
+def validate_workload(
+    profile: advisor.ModelProfile | str | Mapping[str, object],
+    chip: advisor.ChipSpec | str,
+    workload: advisor.WorkloadSpec,
+) -> tuple[str, ...]:
+    """Validate scalar budgets, sharding divisibility, and serving HBM pool fit."""
+    resolved_profile = advisor.resolve_model_profile(profile)
+    chip_spec = advisor.resolve_chip_spec(chip)
+    reasons, has_hard = vmem.collect_validation_reasons(
+        resolved_profile, workload, chip_spec
+    )
+    if has_hard:
+        return tuple(reasons)
+    scope_context = _build_scope_context(resolved_profile, workload, chip_spec)
+    if roofline.is_hbm_pool_overflow(
+        scope_context.hbm_used,
+        chip_spec.hbm_capacity_bytes,
+        workload.hbm_utilization_cap,
+    ):
+        reasons.append("hbm_pool_overflow")
+    return tuple(reasons)

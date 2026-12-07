@@ -31,6 +31,7 @@ from tests.megakernel.advisor_test_helpers import (
     ADVISOR_DATA_DIR,
     ROUND_HALF_UNIT_US,
     build_preset_workload,
+    load_all_hf_snapshots,
     make_chip,
     make_profile,
     make_workload,
@@ -392,7 +393,28 @@ def test_all_scopes_satisfy_band_ordering_and_empirical_bracket(
     report = advisor.advise(profile, workload, "tpu7x")
     assert report.ranking_metric == "step_bound_us"
     assert tuple(scope_est.scope for scope_est in report.scopes) == ALL_SCOPES
-    assert all(scope_est.feasible for scope_est in report.scopes)
+    # Presets without host-table or CED fusion breaks fit all 4 scopes;
+    # deepseek-v4.1-flash crosses Engram breaks with layer_groups=(40,).
+    whole_break_suffix = ", ced_boundary=20" if phase in ("prefill", "mixed") else ""
+    infeasible_scopes_by_preset: dict[str, dict[advisor.FusionScope, str]] = {
+        "deepseek-v4.1-flash": {
+            "layer_group": "Layer groups cross active host-table or CED fusion break",
+            "whole_step": (
+                "Whole-step fusion bounded by host-table break "
+                f"(layers=[1,14]){whole_break_suffix}"
+            ),
+        },
+    }
+    expected_infeasible = infeasible_scopes_by_preset.get(model_slug, {})
+    assert {
+        scope_est.scope for scope_est in report.scopes if not scope_est.feasible
+    } == set(expected_infeasible)
+    for scope_est in report.scopes:
+        if scope_est.scope in expected_infeasible:
+            assert scope_est.reason == expected_infeasible[scope_est.scope]
+            assert "fusion_break" in scope_est.blockers
+        else:
+            assert scope_est.feasible is True
     for scope_est in report.scopes:
         assert (
             scope_est.step_floor_strict_us
@@ -4150,3 +4172,83 @@ def test_verdict_oom_confidence_rationale_and_comparison_guards() -> None:
     pp2_rep = advisor.advise(q35, pp2_wl, "tpu7x", measurements=pp2_trace)
     assert pp2_rep.metrics["per_op_step_us"]["tag"] == "DERIVED"
     assert pp2_rep.confidence != "high"
+
+
+EXPECTED_HF_SNAPSHOT_TOTAL = 9
+_ADDITIONAL_SNAPSHOT_INVARIANTS: dict[str, dict[str, object]] = {
+    "kimi-k3.1-pro": {
+        "num_layers": 93,
+        "num_linear_layers": 69,
+        "num_attention_layers": 24,
+        "hidden_size": 7168,
+        "num_experts": 896,
+        "weight_dtype": "bf16",
+        "expert_dtype": "mxfp4",
+        "state_dtype": "fp32",
+        "expert_weight_block_k": constants.MXFP4_BLOCK_K,
+        "has_attn_output_gate": True,
+        "layer_families": (
+            "dsa",
+            "kda",
+            "moe",
+            "dense_mlp",
+            "dense_prefix_moe",
+        ),
+        "has_dsa": True,
+    },
+    "qwen3.8-2.4t": {
+        "num_layers": 92,
+        "num_linear_layers": 69,
+        "num_attention_layers": 23,
+        "hidden_size": 8192,
+        "num_experts": 512,
+        "weight_dtype": "bf16",
+        "expert_dtype": "bf16",
+        "state_dtype": "bf16",
+        "expert_weight_block_k": None,
+        "has_attn_output_gate": True,
+        "layer_families": ("gqa", "gdn", "moe"),
+        "has_dsa": False,
+    },
+}
+
+
+def test_all_nine_locked_hf_snapshots_parse_and_validate_invariants() -> None:
+    """Verify all 9 locked HF snapshots against preset parity and rejection guards."""
+    snapshots = load_all_hf_snapshots()
+    assert len(snapshots) == EXPECTED_HF_SNAPSHOT_TOTAL
+    expected_extra = frozenset({"deepseek-v3", *_ADDITIONAL_SNAPSHOT_INVARIANTS})
+    assert set(snapshots) == set(models.MODEL_PRESETS) | expected_extra
+
+    ignored_fields = {"name", "dtype_source"}
+    for preset_slug in sorted(models.MODEL_PRESETS):
+        raw_cfg = snapshots[preset_slug]["config"]
+        assert isinstance(raw_cfg, dict)
+        resolved = models.model_profile_from_hf_config(raw_cfg)
+        preset = models.MODEL_PRESETS[preset_slug]
+        assert resolved.name == preset_slug
+        for profile_field in dataclasses.fields(models.ModelProfile):
+            if profile_field.name in ignored_fields:
+                continue
+            assert getattr(resolved, profile_field.name) == getattr(
+                preset, profile_field.name
+            ), f"{preset_slug}.{profile_field.name}"
+
+    dsv3_cfg = snapshots["deepseek-v3"]["config"]
+    assert isinstance(dsv3_cfg, dict)
+    with pytest.raises(models.UnsupportedArchitectureError, match="deepseek_v3"):
+        models.parse_hf_config_profile(dsv3_cfg, name="deepseek-v3")
+    with pytest.raises(models.UnsupportedArchitectureError, match="deepseek_v3"):
+        models.model_profile_from_hf_config(dsv3_cfg)
+
+    for extra_slug, expected_fields in _ADDITIONAL_SNAPSHOT_INVARIANTS.items():
+        extra_cfg = snapshots[extra_slug]["config"]
+        assert isinstance(extra_cfg, dict)
+        parsed = models.parse_hf_config_profile(extra_cfg, name=extra_slug)
+        for field_name, expected_val in expected_fields.items():
+            if field_name == "has_dsa":
+                assert models.has_dsa_profile(parsed) is expected_val
+            else:
+                assert getattr(parsed, field_name) == expected_val
+        with pytest.raises(models.UnsupportedArchitectureError):
+            models.model_profile_from_hf_config(extra_cfg)

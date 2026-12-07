@@ -34,6 +34,7 @@ from tests.megakernel.advisor_test_helpers import (
     build_host_table_profile,
     build_override_sweep_pair,
     find_regime_by_label_prefix,
+    json_scope_map,
     make_hf_config,
     make_sparse_spec,
     make_workload,
@@ -2994,18 +2995,6 @@ def _capture_report_evaluate_scopes(
     return seen_workloads
 
 
-def _json_scope_map(report_mapping: dict[str, object]) -> dict[str, dict[str, object]]:
-    """Index serialized scope dictionaries in a JSON or HTML seed report by name."""
-    raw_scopes = advisor_specs.as_sequence(report_mapping.get("scopes"))
-    assert raw_scopes is not None
-    indexed: dict[str, dict[str, object]] = {}
-    for entry in raw_scopes:
-        scope_dict = advisor_specs.as_mapping(entry)
-        assert scope_dict is not None
-        indexed[str(scope_dict["scope"])] = dict(scope_dict)
-    return indexed
-
-
 def _extract_workbench_seed(html_path: Path) -> tuple[str, dict[str, object]]:
     """Read exported workbench HTML text and parse the embedded `advisor-data` JSON."""
     html_text = html_path.read_text(encoding="utf-8")
@@ -3087,8 +3076,8 @@ def test_serve_export_html_wires_host_table_hbm_overrides(
     ple_true_html, ple_true_seed = ple_html_results["true"]
     assert "fusion_break" in ple_false_html
     assert "fusion_break" not in ple_true_html
-    ple_false_decode = _json_scope_map(_seed_regime_by_phase(ple_false_seed, "decode"))
-    ple_true_decode = _json_scope_map(_seed_regime_by_phase(ple_true_seed, "decode"))
+    ple_false_decode = json_scope_map(_seed_regime_by_phase(ple_false_seed, "decode"))
+    ple_true_decode = json_scope_map(_seed_regime_by_phase(ple_true_seed, "decode"))
     assert ple_false_decode["whole_step"]["feasible"] is False
     assert "fusion_break" in (
         advisor_specs.as_sequence(ple_false_decode["whole_step"]["blockers"]) or ()
@@ -3148,8 +3137,8 @@ def test_serve_export_html_wires_execution_ced_and_rejects_unknown_table(
     ced_active_html, ced_active_seed = ced_html_results["ced"]
     assert "fusion_break" not in ced_full_html
     assert "fusion_break" in ced_active_html
-    full_prefill = _json_scope_map(_seed_regime_by_phase(ced_full_seed, "prefill"))
-    ced_prefill = _json_scope_map(_seed_regime_by_phase(ced_active_seed, "prefill"))
+    full_prefill = json_scope_map(_seed_regime_by_phase(ced_full_seed, "prefill"))
+    ced_prefill = json_scope_map(_seed_regime_by_phase(ced_active_seed, "prefill"))
     assert full_prefill["whole_step"]["feasible"] is True
     assert ced_prefill["whole_step"]["feasible"] is False
     assert "fusion_break" in (
