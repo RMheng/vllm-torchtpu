@@ -628,6 +628,7 @@ class StagedTransferScheduler:
         out: StagedStepOutput,
         reallocated: set[int] | None = None,
         preempted: Set[int] = frozenset(),
+        copied: Set[int] = frozenset(),
     ) -> None:
         """Source blocks of these store jobs are about to be reused.
 
@@ -657,6 +658,13 @@ class StagedTransferScheduler:
         so any later step can hand them to another request, and a pack then
         would store that request's KV under these keys. Their packed parts
         are kept as above.
+
+        `copied` (with `reallocated`): blocks this step's
+        `kv_cache_block_copies` write. The runner applies the copies before
+        the workers' start_load_kv packs the urgent parts, so such a block no
+        longer holds the keyed contents when a pack could read it: a queued
+        part holding one is cancelled (with `rescue_split`, only those
+        blocks), never packed or kept.
         """
         for job_id in job_ids:
             job = self._jobs.get(job_id)
@@ -667,7 +675,11 @@ class StagedTransferScheduler:
                 if part.urgent:
                     continue
                 if reallocated is not None and self._rescue(
-                    part, reallocated, out, preempted=job_id in preempted
+                    part,
+                    reallocated,
+                    out,
+                    preempted=job_id in preempted,
+                    copied=copied,
                 ):
                     continue
                 if part.state == "queued":
@@ -694,6 +706,7 @@ class StagedTransferScheduler:
         out: StagedStepOutput,
         *,
         preempted: bool = False,
+        copied: Set[int] = frozenset(),
     ) -> bool:
         """`staged_rescue`: True if `part` survives this flush."""
         if part.state == "fencing":
@@ -701,11 +714,14 @@ class StagedTransferScheduler:
             return True
         if part.state != "queued" or preempted:
             return False
-        if reallocated.isdisjoint(part.device_block_ids):
+        overwritten = not copied.isdisjoint(part.device_block_ids)
+        if overwritten and not self.rescue_split:
+            return False
+        if not overwritten and reallocated.isdisjoint(part.device_block_ids):
             self.stats["store_kept_queued_parts"] += 1
             return True
         if self.rescue_split:
-            self._rescue_split(part, reallocated, out)
+            self._rescue_split(part, reallocated, out, copied)
             return True
         rows = self.rows.take(len(part.keys))
         if rows is None:
@@ -720,7 +736,11 @@ class StagedTransferScheduler:
         return True
 
     def _rescue_split(
-        self, part: _Part, reallocated: set[int], out: StagedStepOutput
+        self,
+        part: _Part,
+        reallocated: set[int],
+        out: StagedStepOutput,
+        copied: Set[int] = frozenset(),
     ) -> None:
         """`staged_rescue_split`: rescue a queued part block by block.
 
@@ -730,11 +750,18 @@ class StagedTransferScheduler:
         blocks usually has only a few blocks at the free-queue head, so this
         needs far fewer rows than packing the whole part. With fewer free rows
         than reallocated blocks, the first ones that fit are packed and only
-        the rest are cancelled (not the whole part)."""
+        the rest are cancelled (not the whole part). Blocks in `copied` are
+        overwritten before an urgent pack reads them: they are cancelled."""
         job = self._jobs[part.base_job_id]
-        hit = [i for i, b in enumerate(part.device_block_ids) if b in reallocated]
-        n = min(len(hit), self.rows.num_free)
-        take, lost = hit[:n], hit[n:]
+        hit = [
+            i
+            for i, b in enumerate(part.device_block_ids)
+            if b in reallocated or b in copied
+        ]
+        packable = [i for i in hit if part.device_block_ids[i] not in copied]
+        n = min(len(packable), self.rows.num_free)
+        take = packable[:n]
+        lost = [i for i in hit if i not in take]
         if take:
             rows = self.rows.take(n)
             assert rows is not None

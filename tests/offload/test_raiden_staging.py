@@ -814,6 +814,42 @@ class TestStagedStores(unittest.TestCase):
         self.assertEqual(staged.stats["store_kept_queued_parts"], 1)
         self.assertEqual(out.finished_store_job_ids, [])
 
+    def test_rescue_flush_never_rescues_a_copy_destination(self):
+        """A `kv_cache_block_copies` destination is overwritten before an
+        urgent pack runs: the queued part holding it is cancelled even with
+        free rows, and with the split only that block is."""
+        for split, cancelled, urgent, queued in (
+            (False, [0, 1], set(), [[42, 43]]),
+            (True, [1], {(40,)}, [[42, 43]]),
+        ):
+            store = FakeKVCacheStore()
+            manager = make_manager(store, device_block_size_factor=1, num_blocks=64)
+            staged = rs.StagedTransferScheduler(manager, 4, 2, rescue_split=split)
+            keys = [_key(i) for i in range(4)]  # parts of 2
+            manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+            staged.add_store_job(5, keys, [40, 41, 42, 43])
+            out = rs.StagedStepOutput()
+            staged.flush({5}, out, reallocated={40, 41}, copied={41})
+            self.assertEqual(
+                {tuple(blocks) for blocks, _ in out.urgent_packs.values()}, urgent
+            )
+            for i, k in enumerate(keys):
+                self.assertEqual(k in manager._inflight_store_keys, i not in cancelled)
+            self.assertEqual(
+                [staged._parts[p].device_block_ids for p in staged._store_queue],
+                queued,
+            )
+
+    def test_rescue_flush_cancels_a_copy_destination_not_fresh_this_step(self):
+        store, manager, staged = _staged(rows=4)
+        keys = [_key(i) for i in range(2)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        staged.add_store_job(5, keys, [40, 41])
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated=set(), copied={40})
+        self.assertEqual(out.finished_store_job_ids, [5])
+        self.assertEqual(staged.stats["store_kept_queued_parts"], 0)
+
     def test_flush_without_rescue_still_cancels_whole_job(self):
         store, manager, staged = _staged(rows=4)
         keys = [_key(i) for i in range(4)]

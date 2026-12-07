@@ -130,6 +130,7 @@ from vllm_torchtpu.offload.raiden_store import (
 from vllm_torchtpu.offload.raiden_write_back import (
     WriteBackPolicy,
     WriteBackScheduler,
+    copy_destinations,
 )
 
 if TYPE_CHECKING:
@@ -507,6 +508,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if reallocated is not None
             else frozenset()
         )
+        # Blocks this step's KV block copies overwrite before an urgent pack
+        # could read them; the staged flush never rescues them.
+        copied = (
+            copy_destinations(scheduler_output)
+            if reallocated is not None
+            else frozenset()
+        )
         write_back = self._write_back
         urgent_reqs: Set[str] = frozenset()
         if write_back is None:
@@ -525,6 +533,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 urgent_reqs,
                 reallocated=reallocated,
                 preempted=preempted,
+                copied=copied,
             )
 
         manager = self._raiden_manager
@@ -747,6 +756,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         urgent_reqs: Set[str] = frozenset(),
         reallocated: set[int] | None = None,
         preempted: Set[int] = frozenset(),
+        copied: Set[int] = frozenset(),
     ) -> RaidenOffloadingConnectorMetadata:
         """`build_connector_meta` with staging rows between HBM and Raiden.
 
@@ -765,7 +775,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         then cancels only parts that lose data (`StagedTransferScheduler.flush`),
         so a late store that does not fit the free rows as a whole still packs
         the parts that do. `preempted`: jobs of requests preempted this step,
-        whose queued parts the flush cancels.
+        whose queued parts the flush cancels. `copied`: this step's
+        `kv_cache_block_copies` destinations, which the flush never rescues.
         """
         out = StagedStepOutput()
         for job_id, job in meta.store_jobs.items():
@@ -797,6 +808,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             out,
             reallocated=reallocated,
             preempted=preempted,
+            copied=copied,
         )
         staged.step(out)
         return RaidenOffloadingConnectorMetadata(

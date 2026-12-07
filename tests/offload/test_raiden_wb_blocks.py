@@ -406,12 +406,14 @@ def _staged_late_step(
     rescue_split=False,
     base_updates=False,
     preempted=False,
+    copies=(),
 ):
     """One staged step with write-back's late store. `base_updates`: the
     stand-in base build first runs the connector's real `_update_req_states`
     (on the real base), which clears the fresh-block watch, as the real base
     `build_connector_meta` does before it builds the jobs. `preempted`: the
-    step preempts a request whose transfer job is the store."""
+    step preempts a request whose transfer job is the store. `copies`: the
+    step's `kv_cache_block_copies` as (src, dst) pairs."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         OffloadingConnectorMetadata,
     )
@@ -452,7 +454,7 @@ def _staged_late_step(
             assert self._fresh_block_ids == set()
         return meta
 
-    output = _output()
+    output = _output(copies=copies)
     if preempted:
         output.preempted_req_ids = {"p"}
         s._req_status["p"] = SimpleNamespace(transfer_jobs={7})
@@ -551,6 +553,24 @@ def test_staged_rescue_cancels_the_queued_parts_of_a_preempted_request(split):
     cancelled = [c.args[0] for c in mgr.on_store_job_cancelled.call_args_list]
     assert sorted(cancelled) == [[keys[1]], [keys[2]]]
     assert s._staged.stats["store_kept_queued_parts"] == 0
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_staged_rescue_never_packs_a_block_copy_destination(split):
+    """Block 6 is fresh and this step's copy destination: the runner copies
+    into it before start_load_kv, so the rescue must not pack it."""
+    s, mgr, keys, res = _staged_late_step(
+        num_rows=4,
+        taken=2,
+        rescue=True,
+        store_blocks=(6, 7),
+        rescue_split=split,
+        copies=[(3, 6)],
+    )
+    assert res.staging_urgent_packs == {}
+    cancelled = [c.args[0] for c in mgr.on_store_job_cancelled.call_args_list]
+    # The split cancels only block 6; without it the whole part [6, 7] goes.
+    assert cancelled == ([[keys[1]]] if split else [[keys[1], keys[2]]])
 
 
 @pytest.mark.usefixtures("_block_pool_watch")
