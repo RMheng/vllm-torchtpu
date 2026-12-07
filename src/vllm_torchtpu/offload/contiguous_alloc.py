@@ -67,28 +67,21 @@ def oldest_runs(queue: Any, num_blocks: int, scan: int) -> list | None:
     # Longest first; a stable sort keeps lower ids first among equals.
     runs.sort(key=len, reverse=True)
     chosen: list = []
-    taken: set[int] = set()
 
-    def take(b) -> bool:
-        nonlocal cached_budget
-        if b.block_hash is not None:
-            if cached_budget == 0:
-                return False
-            cached_budget -= 1
-        chosen.append(b)
-        taken.add(b.block_id)
-        return True
-
+    # A cached block over the budget is skipped, not the end of its run: the
+    # uncached blocks after it are still consecutive with each other.
     for run in runs:
         for b in run:
-            if len(chosen) == num_blocks or not take(b):
+            if len(chosen) == num_blocks:
                 break
-    # Top up in LRU order: the oldest `num_blocks` alone fit the budget.
-    for b in candidates:
-        if len(chosen) == num_blocks:
-            break
-        if b.block_id not in taken:
-            take(b)
+            if b.block_hash is not None:
+                if cached_budget == 0:
+                    continue
+                cached_budget -= 1
+            chosen.append(b)
+    # Every candidate was offered, and the oldest `num_blocks` alone fit the
+    # budget, so the runs filled the request.
+    assert len(chosen) == num_blocks, (len(chosen), num_blocks)
     chosen.sort(key=lambda b: b.block_id)
     return chosen
 

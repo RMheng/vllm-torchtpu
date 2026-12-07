@@ -439,12 +439,26 @@ def test_oldest_runs_leaves_the_pool_order_when_the_scan_has_no_choice():
     assert contiguous_alloc.oldest_runs(_queue([5, 1, 3]), 3, 3) is None
 
 
-def test_oldest_runs_tops_up_in_lru_order():
-    # No cached block among the oldest two: the run 1..4 stops at cached 1,
-    # 7 is taken, and the top-up adds the oldest block left (4).
+def test_oldest_runs_skips_cached_blocks_over_the_budget():
+    # No cached block among the oldest two: the run 1..4 skips cached 1..3
+    # and takes 4, then the next run gives 7.
     got = contiguous_alloc.oldest_runs(_queue([7, 4, 1, 2, 3], cached={1, 2, 3}), 2, 5)
     assert [b.block_id for b in got] == [4, 7]
     assert all(b.block_hash is None for b in got)
+
+
+def test_oldest_runs_keeps_the_uncached_tail_of_a_run():
+    # The run 1..4 starts with cached 1 and the budget is 0: 1 is skipped and
+    # 2..4 are still taken, not the scattered 10, 20, 30.
+    got = contiguous_alloc.oldest_runs(
+        _queue([10, 20, 30, 1, 2, 3, 4], cached={1}), 3, 7
+    )
+    assert [b.block_id for b in got] == [2, 3, 4]
+    # A cached block inside a run splits it the same way.
+    got = contiguous_alloc.oldest_runs(
+        _queue([10, 20, 30, 40, 1, 2, 3, 4, 5], cached={3}), 4, 9
+    )
+    assert [b.block_id for b in got] == [1, 2, 4, 5]
 
 
 @pytest.mark.parametrize("factor", [None, 1, 3])
