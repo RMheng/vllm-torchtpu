@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import gzip
 import http.client
@@ -26,7 +27,6 @@ import shutil
 import socket
 import tempfile
 import threading
-from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -34,32 +34,57 @@ from xml.parsers import expat
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import (
+    build_engram_host_table,
+    build_host_table_profile,
+    build_override_sweep_pair,
+    build_tp_flip_profiles,
+    load_hf_snapshot_config,
+    make_hf_config,
+    make_sparse_spec,
+    make_workload,
+    register_synthetic_config,
+)
 from tests.megakernel.test_advisor_calibrate import (
     _build_perfetto_trace,
     _build_xplane_bytes,
     _XlaModuleSpec,
 )
 from vllm_torchtpu.megakernel import advisor
+from vllm_torchtpu.megakernel.advisor import (
+    assets,
+    cli,
+    constants,
+    models,
+    report,
+    serve,
+    specs,
+    workbench,
+)
 from vllm_torchtpu.megakernel.advisor.regimes import _evaluate_sweep_workloads
 from vllm_torchtpu.megakernel.advisor.serve import (
     DEFAULT_SERVE_HOST,
     DEFAULT_SERVE_PORT,
     MAX_TCP_PORT,
+    _default_layout_for_phase,
     _dispatch_post_route,
     _format_server_url,
     _select_server_class,
     _WorkbenchHTTPServer,
     _WorkbenchServerState,
-    _workload_from_json,
+    _workload_with_server_defaults,
     validate_loopback_host,
 )
 from vllm_torchtpu.megakernel.advisor.verdict import ROUND_US_DECIMALS
-from vllm_torchtpu.megakernel.advisor.workbench import _initial_shell_fields
+from vllm_torchtpu.megakernel.advisor.workbench import (
+    _initial_shell_fields,
+    sweep_reference_workload,
+)
 from vllm_torchtpu.megakernel.core import errors
 from vllm_torchtpu.megakernel.core.exec_spec import Tiles
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Iterator, Mapping
 
 SVG_BLOCK_RE = re.compile(r"<svg\b.*?</svg>", re.DOTALL)
 ADVISOR_DATA_RE = re.compile(
@@ -151,30 +176,6 @@ def _expect_list(value: object) -> list[object]:
     return cast("list[object]", value)
 
 
-@contextmanager
-def _running_workbench_server(
-    model_slug: str = "qwen3.5-397b",
-    chip_name: str = "tpu7x",
-) -> Generator[tuple[str, int]]:
-    """Start an ephemeral loopback workbench server and yield `(host, port)`."""
-    server = advisor.create_workbench_server(
-        model=model_slug,
-        chip=chip_name,
-        host="127.0.0.1",
-        port=0,
-    )
-    host = str(server.server_address[0])
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield host, port
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5.0)
-
-
 def _get_text(host: str, port: int, path: str) -> tuple[int, str]:
     """Send an HTTP GET request over loopback and return `(status, body_text)`."""
     conn = http.client.HTTPConnection(host, port, timeout=15.0)
@@ -186,27 +187,70 @@ def _get_text(host: str, port: int, path: str) -> tuple[int, str]:
         conn.close()
 
 
-def _post_json(
+def post_json(
     host: str,
     port: int,
     path: str,
-    payload: dict[str, object],
+    payload: Mapping[str, object],
+    *,
+    timeout_s: float = 30.0,
 ) -> tuple[int, dict[str, object]]:
-    """Send a JSON HTTP POST request and return `(status_code, decoded_json)`."""
-    body = json.dumps(payload).encode("utf-8")
-    conn = http.client.HTTPConnection(host, port, timeout=30.0)
+    """Send a JSON HTTP POST request and return status code and decoded JSON body."""
+    body = json.dumps(dict(payload)).encode("utf-8")
+    connection = http.client.HTTPConnection(host, port, timeout=timeout_s)
     try:
-        conn.request(
+        connection.request(
             "POST",
             path,
             body=body,
             headers={"Content-Type": "application/json"},
         )
-        resp = conn.getresponse()
-        raw = resp.read().decode("utf-8")
-        return resp.status, json.loads(raw)
+        response = connection.getresponse()
+        return response.status, json.loads(response.read().decode("utf-8"))
     finally:
-        conn.close()
+        connection.close()
+
+
+def post_json_ok(
+    host: str,
+    port: int,
+    path: str,
+    payload: Mapping[str, object],
+    *,
+    timeout_s: float = 30.0,
+) -> dict[str, object]:
+    """Send a JSON HTTP POST request, assert HTTP 200 OK, and return the body."""
+    status, body = post_json(host, port, path, payload, timeout_s=timeout_s)
+    assert status == HTTP_STATUS_OK, f"{path} returned {status}: {body}"
+    return body
+
+
+@contextlib.contextmanager
+def running_workbench_server(
+    model: models.ModelProfile | str,
+    *,
+    chip: str = "tpu7x",
+    base_workload: specs.WorkloadSpec | None = None,
+) -> Iterator[tuple[str, int]]:
+    """Start an ephemeral workbench server on a daemon thread and stop on exit."""
+    server = serve.create_workbench_server(
+        model=model,
+        chip=chip,
+        options=serve.WorkbenchServerOptions(port=0, base_workload=base_workload),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield str(server.server_address[0]), server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def json_roundtrip(payload: object) -> object:
+    """Serialize and parse `payload` through JSON to match HTTP wire types."""
+    return json.loads(json.dumps(payload))
 
 
 @pytest.mark.parametrize("model_slug", sorted(advisor.MODEL_PRESETS))
@@ -219,19 +263,13 @@ def test_serve_api_advise_matches_python_api(model_slug: str) -> None:
         phase="decode",
         batch=16,
         context=8192,
-        tp=decode_layout.tp,
-        ep=decode_layout.ep,
-        dp=decode_layout.dp,
-        pp=decode_layout.pp,
-        dcp=decode_layout.dcp,
-        pcp=decode_layout.pcp,
-    )
+    ).with_layout(decode_layout)
     report = advisor.advise(profile, workload, chip_spec)
     expected_report = json.loads(json.dumps(report.to_dict()))
     expected_waterfall = json.loads(
         json.dumps(dataclasses.asdict(advisor.workbench.compute_waterfall_bars(report)))
     )
-    with _running_workbench_server(model_slug=model_slug) as (host, port):
+    with running_workbench_server(model_slug) as (host, port):
         get_status, html_text = _get_text(host, port, "/")
         assert get_status == HTTP_STATUS_OK
         match = ADVISOR_DATA_RE.search(html_text)
@@ -243,7 +281,7 @@ def test_serve_api_advise_matches_python_api(model_slug: str) -> None:
         assert "zero_floor_report" not in default_eval
         assert set(default_eval) == {"report", "waterfall"}
 
-        status, response_body = _post_json(
+        status, response_body = post_json(
             host,
             port,
             "/api/advise",
@@ -274,8 +312,8 @@ def test_serve_api_phase_map_matches_bucket_schedule() -> None:
     sweep = advisor.advise_regimes(model_slug, "tpu7x")
     expected_schedule = advisor.build_bucket_schedule(sweep).to_dict()
 
-    with _running_workbench_server(model_slug=model_slug) as (host, port):
-        status, payload = _post_json(
+    with running_workbench_server(model_slug) as (host, port):
+        status, payload = post_json(
             host,
             port,
             "/api/phase_map",
@@ -353,8 +391,8 @@ def test_serve_api_calibrate_parses_trace_formats(
         options=advisor.CalibrateOptions(chip="tpu7x", model="qwen3.5-397b"),
     )
 
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        status, body = _post_json(
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        status, body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -370,7 +408,7 @@ def test_serve_api_calibrate_parses_trace_formats(
             key: val for key, val in expected.items() if key != "source"
         }
 
-        advise_status, advise_body = _post_json(
+        advise_status, advise_body = post_json(
             host,
             port,
             "/api/advise",
@@ -391,8 +429,8 @@ def test_serve_api_calibrate_rejects_bad_payloads_and_cleans_tempdirs() -> None:
     temp_root = Path(tempfile.gettempdir())
     before_upload_dirs = {entry.name for entry in temp_root.glob("mka_wb_upload_*")}
 
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        bad_status, bad_body = _post_json(
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        bad_status, bad_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -404,7 +442,7 @@ def test_serve_api_calibrate_rejects_bad_payloads_and_cleans_tempdirs() -> None:
         assert bad_status == HTTP_STATUS_BAD_REQUEST
         assert "Invalid JSON upload" in str(bad_body["error"])
 
-        trav_status, trav_body = _post_json(
+        trav_status, trav_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -596,18 +634,11 @@ def test_serve_cli_supports_config_flag_and_rejects_mutual_exclusion(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Verify `advisor serve --config` works, calibrates, and enforces exclusivity."""
-    snapshot_path = (
-        Path(__file__).resolve().parent
-        / "data"
-        / "advisor"
-        / "hf_configs"
-        / "qwen3.5-397b.json"
-    )
     cfg_dir = tmp_path / "custom_qwen_dir"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     hf_cfg_path = cfg_dir / "config.json"
     hf_cfg_path.write_text(
-        json.dumps(json.loads(snapshot_path.read_text(encoding="utf-8"))["config"]),
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")),
         encoding="utf-8",
     )
     export_path = tmp_path / "config_workbench.html"
@@ -642,7 +673,7 @@ def test_serve_cli_supports_config_flag_and_rejects_mutual_exclusion(
         perfetto_bytes = json.dumps(
             _build_perfetto_trace(synthetic_default=True)
         ).encode("utf-8")
-        cal_status, cal_body = _post_json(
+        cal_status, cal_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -875,8 +906,8 @@ def test_serve_api_rejects_invalid_json_types_and_zero_efficiencies(
     error_fragment: str,
 ) -> None:
     """Verify `POST /api/advise` fails closed on invalid JSON payload fields."""
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        status, body = _post_json(host, port, "/api/advise", payload)
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        status, body = post_json(host, port, "/api/advise", payload)
         assert status == HTTP_STATUS_BAD_REQUEST
         assert error_fragment in str(body["error"])
 
@@ -928,8 +959,8 @@ def test_phase_map_supports_dp_gt_1_prefill_and_verify(
     payload: dict[str, object],
 ) -> None:
     """Verify `POST /api/phase_map` succeeds without invalid cells on prefill/verify."""
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        status, response_body = _post_json(host, port, "/api/phase_map", payload)
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        status, response_body = post_json(host, port, "/api/phase_map", payload)
         assert status == HTTP_STATUS_OK
         cells = _expect_list(response_body["cells"])
         assert cells
@@ -1406,7 +1437,7 @@ def test_serve_api_advise_roundtrips_serialized_regime_workloads(
     model_slug: str,
     label_prefix: str,
 ) -> None:
-    """Verify `_workload_from_json` and `POST /api/advise` preserve regime fields."""
+    """Verify `workload_spec_from_mapping` and `POST /api/advise` preserve fields."""
     sweep = advisor.advise_regimes(
         model_slug,
         "tpu7x",
@@ -1417,7 +1448,7 @@ def test_serve_api_advise_roundtrips_serialized_regime_workloads(
     entry = next(
         regime for regime in sweep.regimes if regime.label.startswith(label_prefix)
     )
-    parsed_workload = _workload_from_json(entry.workload)
+    parsed_workload = specs.workload_spec_from_mapping(entry.workload)
     raw_groups = _expect_list(entry.workload["layer_groups"])
     assert parsed_workload.chunk_size == entry.workload["chunk_size"]
     assert parsed_workload.layer_groups == tuple(raw_groups)
@@ -1427,8 +1458,8 @@ def test_serve_api_advise_roundtrips_serialized_regime_workloads(
     assert parsed_workload.prefix_hit_rate == entry.workload["prefix_hit_rate"]
     assert parsed_workload.dispatch_regime == "auto"
 
-    with _running_workbench_server(model_slug=model_slug) as (host, port):
-        status, response_body = _post_json(host, port, "/api/advise", entry.workload)
+    with running_workbench_server(model_slug) as (host, port):
+        status, response_body = post_json(host, port, "/api/advise", entry.workload)
         assert status == HTTP_STATUS_OK
         assert set(response_body) == {"report", "waterfall"}
         report = _expect_dict(response_body["report"])
@@ -1539,7 +1570,7 @@ def _send_raw_request(
 
 def test_serve_rejects_foreign_host_header_with_403() -> None:
     """Verify `GET` and `POST` refuse foreign `Host` headers with HTTP 403 JSON."""
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
+    with running_workbench_server("qwen3.5-397b") as (host, port):
         get_status, get_body = _send_raw_request(
             (host, port),
             "GET",
@@ -1589,7 +1620,7 @@ def test_serve_rejects_foreign_origin_and_non_json_post_leaving_state_unchanged(
             ).decode("ascii"),
         }
     ).encode("utf-8")
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
+    with running_workbench_server("qwen3.5-397b") as (host, port):
         csrf_status, csrf_body = _send_raw_request(
             (host, port),
             "POST",
@@ -1617,7 +1648,7 @@ def test_serve_rejects_foreign_origin_and_non_json_post_leaving_state_unchanged(
         assert plain_status == HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE
         assert "error" in json.loads(plain_body)
 
-        adv_status, adv_body = _post_json(
+        adv_status, adv_body = post_json(
             host,
             port,
             "/api/advise",
@@ -1642,7 +1673,7 @@ def test_serve_accepts_same_origin_requests_across_routes_and_loopback_hosts() -
         }
     ).encode("utf-8")
 
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
+    with running_workbench_server("qwen3.5-397b") as (host, port):
         origin = f"http://{host}:{port}"
         for get_route in ("/", "/index.html"):
             get_status, html_text = _send_raw_request(
@@ -1837,11 +1868,15 @@ def test_phase_map_cell_parameters_reproduce_active_tokens_and_scope() -> None:
         )
         for raw_cell in _expect_list(phase_map["cells"]):
             cell_dict = _expect_dict(raw_cell)
+            effective_context = int(
+                cast("int", cell_dict.get("effective_context", cell_dict["context"]))
+            )
+            assert int(cast("int", cell_dict["chunk_size"])) <= effective_context
             cell_workload = dataclasses.replace(
                 base_workload,
                 batch=int(cast("int", cell_dict["batch"])),
                 isl=int(cast("int", cell_dict["isl"])),
-                context=int(cast("int", cell_dict["context"])),
+                context=effective_context,
                 chunk_size=int(cast("int", cell_dict["chunk_size"])),
                 spec_tokens=int(cast("int", cell_dict["spec_tokens"])),
             )
@@ -1926,8 +1961,8 @@ def test_serve_api_calibrate_supports_pp_and_rejects_invalid_pp() -> None:
         xla_module=_XlaModuleSpec(num_layers=stage_layers, num_ops_override=24)
     )
     encoded = base64.b64encode(raw_bytes).decode("ascii")
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        ok_status, ok_body = _post_json(
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        ok_status, ok_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -1940,7 +1975,7 @@ def test_serve_api_calibrate_supports_pp_and_rejects_invalid_pp() -> None:
         assert source["pp"] == CAL_PP_STAGE_COUNT
         assert launch["num_layers_norm"] == stage_layers
 
-        bad_status, bad_body = _post_json(
+        bad_status, bad_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -1968,7 +2003,7 @@ def test_serve_api_calibrate_supports_pp_and_rejects_invalid_pp() -> None:
     c_thread = threading.Thread(target=custom_server.serve_forever, daemon=True)
     c_thread.start()
     try:
-        custom_status, custom_body = _post_json(
+        custom_status, custom_body = post_json(
             c_host,
             c_port,
             "/api/calibrate",
@@ -2180,6 +2215,7 @@ def test_workbench_ui_scratchpad_labels_and_pass_pluralization(
     gjs_bin = shutil.which("gjs")
     if gjs_bin is None:
         pytest.skip("gjs not installed")
+    assert gjs_bin is not None
 
     match = ADVISOR_DATA_RE.search(wb_html)
     assert match is not None
@@ -2245,6 +2281,7 @@ def test_workbench_startup_measurements_shows_measured_inspector(
     gjs_bin = shutil.which("gjs")
     if gjs_bin is None:
         pytest.skip("gjs not installed")
+    assert gjs_bin is not None
     driver_js = tmp_path / "gjs_startup_cal.js"
     driver_js.write_text(
         "\n".join(
@@ -2497,6 +2534,7 @@ def test_workbench_upload_refreshes_regime_evals_for_pin_regime(
     gjs_bin = shutil.which("gjs")
     if gjs_bin is None:
         pytest.skip("gjs not installed")
+    assert gjs_bin is not None
     _run_pin_regime_upload_gjs(
         gjs_bin,
         tmp_path,
@@ -2568,6 +2606,7 @@ def test_workbench_fmt_ctx_512_and_pp_floor_label_and_export_pp_guard(
     gjs_bin = shutil.which("gjs")
     if gjs_bin is None:
         pytest.skip("gjs not installed")
+    assert gjs_bin is not None
     driver_js = tmp_path / "gjs_fmt_pp.js"
     driver_js.write_text(
         "\n".join(
@@ -2643,6 +2682,7 @@ def test_workbench_stage_floor_uses_typed_step_floor_kind(tmp_path: Path) -> Non
     gjs_bin = shutil.which("gjs")
     if gjs_bin is None:
         pytest.skip("gjs not installed")
+    assert gjs_bin is not None
     driver_js = tmp_path / "gjs_step_floor_kind.js"
     driver_js.write_text(
         "\n".join(
@@ -2819,16 +2859,16 @@ def test_workbench_rejects_unknown_keys_and_preserves_wide_axes_and_ring_plan(
         {"ring_plan": {"dense_slots": 2, "unknown_slot": 1}},
     ):
         with pytest.raises(errors.MegakernelConfigError):
-            _workload_from_json(bad_mapping)
+            specs.workload_spec_from_mapping(bad_mapping)
 
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
+    with running_workbench_server("qwen3.5-397b") as (host, port):
         for route in ("/api/advise", "/api/phase_map"):
             for bad_payload in (
                 {"batch": 16, "unknown_field": 1},
                 {"efficiency": {"eta_hbm": 0.8}, "eta_hbm": 0.9},
                 {"ring_plan": {"dense_slots": 2, "bad_ring_key": 3}},
             ):
-                status, body = _post_json(host, port, route, bad_payload)
+                status, body = post_json(host, port, route, bad_payload)
                 assert status == HTTP_STATUS_BAD_REQUEST
                 assert "error" in body
         cal_bytes = json.dumps(
@@ -2838,7 +2878,7 @@ def test_workbench_rejects_unknown_keys_and_preserves_wide_axes_and_ring_plan(
                 "launch_gap_us": {"p50": 1.5, "p90": 2.0, "n": 4},
             }
         ).encode("utf-8")
-        bad_cal_status, bad_cal_body = _post_json(
+        bad_cal_status, bad_cal_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -2896,6 +2936,7 @@ def test_workbench_rejects_unknown_keys_and_preserves_wide_axes_and_ring_plan(
     gjs_bin = shutil.which("gjs")
     if gjs_bin is None:
         pytest.skip("gjs not installed")
+    assert gjs_bin is not None
     js_source = advisor.assets.load_workbench_js()
     fetch_mock = "\n".join(
         [
@@ -2993,8 +3034,8 @@ def test_serve_allowlists_port_validation_and_atomic_upload_sanitization() -> No
         },
     }
 
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        cal_status, cal_body = _post_json(
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        cal_status, cal_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -3013,7 +3054,7 @@ def test_serve_allowlists_port_validation_and_atomic_upload_sanitization() -> No
         assert isinstance(initial_source, str)
         assert initial_source
 
-        xplane_status, xplane_body = _post_json(
+        xplane_status, xplane_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -3031,7 +3072,7 @@ def test_serve_allowlists_port_validation_and_atomic_upload_sanitization() -> No
         assert active_source
 
         for bad_phase in ("bogus_phase", 123):
-            phase_err_status, phase_err_body = _post_json(
+            phase_err_status, phase_err_body = post_json(
                 host,
                 port,
                 "/api/calibrate",
@@ -3046,7 +3087,7 @@ def test_serve_allowlists_port_validation_and_atomic_upload_sanitization() -> No
             assert phase_err_status == HTTP_STATUS_BAD_REQUEST
             assert "error" in phase_err_body
 
-        bad_json_status, bad_json_body = _post_json(
+        bad_json_status, bad_json_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -3059,7 +3100,7 @@ def test_serve_allowlists_port_validation_and_atomic_upload_sanitization() -> No
         assert "corrupt_upper.JSON" in str(bad_json_body["error"])
         assert "mka_wb_upload_" not in str(bad_json_body["error"])
 
-        empty_status, empty_body = _post_json(
+        empty_status, empty_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -3073,7 +3114,7 @@ def test_serve_allowlists_port_validation_and_atomic_upload_sanitization() -> No
         assert empty_status == HTTP_STATUS_BAD_REQUEST
         assert "zero empirical metrics" in str(empty_body["error"])
 
-        adv_status, adv_body = _post_json(
+        adv_status, adv_body = post_json(
             host,
             port,
             "/api/advise",
@@ -3083,7 +3124,7 @@ def test_serve_allowlists_port_validation_and_atomic_upload_sanitization() -> No
         adv_metrics = _expect_dict(_expect_dict(adv_body["report"])["metrics"])
         assert _expect_dict(adv_metrics["launch_gap_us"])["tag"] == "MEASURED"
 
-        reset_status, reset_body = _post_json(
+        reset_status, reset_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -3100,8 +3141,8 @@ def test_serve_allowlists_port_validation_and_atomic_upload_sanitization() -> No
 
 def test_serve_inherits_mesh_defaults_and_gates_bucket_schedule() -> None:
     """Verify omitted mesh defaults on kimi-k3, base tuning, and bucket gating."""
-    with _running_workbench_server(model_slug="kimi-k3") as (host, port):
-        status, body = _post_json(
+    with running_workbench_server("kimi-k3") as (host, port):
+        status, body = post_json(
             host, port, "/api/advise", {"phase": "decode", "batch": 16}
         )
         assert status == HTTP_STATUS_OK
@@ -3222,8 +3263,8 @@ def test_serve_phase_map_preserves_bucket_schedule_for_startup_regimes() -> None
         entry for entry in sweep.regimes if entry.label.startswith("Decode Med")
     )
 
-    with _running_workbench_server(model_slug=model_slug) as (host, port):
-        med_status, med_payload = _post_json(
+    with running_workbench_server(model_slug) as (host, port):
+        med_status, med_payload = post_json(
             host,
             port,
             "/api/phase_map",
@@ -3234,7 +3275,7 @@ def test_serve_phase_map_preserves_bucket_schedule_for_startup_regimes() -> None
         assert "bucket_schedule_note" not in med_payload
 
         for entry in sweep.regimes:
-            reg_status, reg_payload = _post_json(
+            reg_status, reg_payload = post_json(
                 host,
                 port,
                 "/api/phase_map",
@@ -3255,7 +3296,7 @@ def test_serve_phase_map_preserves_bucket_schedule_for_startup_regimes() -> None
             {"dispatch_regime": "zero_floor"},
             {"ring_plan": {"dense_slots": 3, "expert_slots": 2}},
         ):
-            ov_status, ov_payload = _post_json(
+            ov_status, ov_payload = post_json(
                 host,
                 port,
                 "/api/phase_map",
@@ -3600,6 +3641,7 @@ def _assert_empty_regimes_overflow_gjs(
         "\n".join(
             [
                 *_browser_dom_preamble(empty_seed, wb_html),
+                "const byId = (id) => document.getElementById(id);",
                 js_source,
                 (
                     "print(JSON.stringify({ arenaSvg: "
@@ -3633,6 +3675,7 @@ def test_workbench_js_phase_switch_status_render_and_state_guards(
     gjs_bin = shutil.which("gjs")
     if gjs_bin is None:
         pytest.skip("gjs not installed")
+    assert gjs_bin is not None
     pp4_idx, pp8_idx, mb4_idx, mb8_idx = _append_waterfall_mismatch_regimes(
         seed_custom, profile, chip_spec
     )
@@ -3836,7 +3879,7 @@ def _assert_calibrate_atomicity_and_prior_handling(
             "launch_gap_us": {"p50": 2.5, "p90": 3.0, "n": 10},
         }
     ).encode("utf-8")
-    cal_status, cal_body = _post_json(
+    cal_status, cal_body = post_json(
         host,
         port,
         "/api/calibrate",
@@ -3858,7 +3901,7 @@ def _assert_calibrate_atomicity_and_prior_handling(
         b'"source":{"kind":"architectural_prior","chip":"tpu7x",'
         b'"model":"qwen3.5-397b","desc":NaN}}'
     )
-    nan_prior_status, _ = _post_json(
+    nan_prior_status, _ = post_json(
         host,
         port,
         "/api/calibrate",
@@ -3894,7 +3937,7 @@ def _assert_calibrate_atomicity_and_prior_handling(
             },
         }
     ).encode("utf-8")
-    prior_status, prior_body = _post_json(
+    prior_status, prior_body = post_json(
         host,
         port,
         "/api/calibrate",
@@ -3908,7 +3951,7 @@ def _assert_calibrate_atomicity_and_prior_handling(
     assert prior_body["measurements_source"] is None
     assert state.snapshot()[0] is None
 
-    re_status, re_body = _post_json(
+    re_status, re_body = post_json(
         host,
         port,
         "/api/calibrate",
@@ -3927,7 +3970,7 @@ def _assert_calibrate_atomicity_and_prior_handling(
         / "tpu7x_public.json"
     )
     bundled_bytes = bundled_prior_path.read_bytes()
-    pub_status, pub_body = _post_json(
+    pub_status, pub_body = post_json(
         host,
         port,
         "/api/calibrate",
@@ -3947,7 +3990,7 @@ def _assert_calibrate_atomicity_and_prior_handling(
         b'"model":"qwen3.5-397b","desc":NaN},'
         b'"launch_gap_us":{"p50":1.5,"p90":2.0,"n":4}}'
     )
-    nan_emp_status, _ = _post_json(
+    nan_emp_status, _ = post_json(
         host,
         port,
         "/api/calibrate",
@@ -3958,7 +4001,7 @@ def _assert_calibrate_atomicity_and_prior_handling(
     )
     assert nan_emp_status == HTTP_STATUS_BAD_REQUEST
     assert state.snapshot()[0] is None
-    adv_status, adv_body = _post_json(
+    adv_status, adv_body = post_json(
         host, port, "/api/advise", {"phase": "decode", "batch": 16}
     )
     assert adv_status == HTTP_STATUS_OK
@@ -4438,6 +4481,2036 @@ def test_workbench_js_vmem_phase_switch_and_top_bar_via_gjs(tmp_path: Path) -> N
     assert f"({expected_ach_pct:.1f}% achievable)" in str(pp8_res["summaryHtml"])
 
 
+def test_workbench_mixed_phase_map_uses_zero_spec_tokens() -> None:
+    """Verify mixed/prefill sweep reference workloads zero out decode spec_tokens."""
+    expected_spec_tokens = 3
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    sweep = advisor.advise_regimes(profile, chip_spec)
+    updated_regimes = tuple(
+        dataclasses.replace(
+            entry,
+            workload={**entry.workload, "spec_tokens": expected_spec_tokens},
+        )
+        if entry.phase == "decode"
+        else entry
+        for entry in sweep.regimes
+    )
+    spec_sweep = dataclasses.replace(sweep, regimes=updated_regimes)
+
+    assert (
+        sweep_reference_workload(spec_sweep, phase="decode").spec_tokens
+        == expected_spec_tokens
+    )
+    assert sweep_reference_workload(spec_sweep, phase="mixed").spec_tokens == 0
+    assert sweep_reference_workload(spec_sweep, phase="prefill").spec_tokens == 0
+    mixed_map = advisor.workbench.build_phase_map_payload(
+        profile,
+        chip_spec,
+        spec_sweep,
+        options=advisor.workbench.PhaseMapOptions(
+            phase="mixed", include_bucket_schedule=False
+        ),
+    )
+    mixed_cells = _expect_list(mixed_map["cells"])
+    assert mixed_cells
+    assert all(_expect_dict(cell)["spec_tokens"] == 0 for cell in mixed_cells)
+
+
+def test_serve_api_advise_execution_and_host_table_overrides() -> None:
+    """Verify `POST /api/advise` handles execution and host-table overrides."""
+    engram_l1 = build_engram_host_table()
+    profile = build_host_table_profile(
+        "serve-break-test",
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1024.0,
+            select_tokens=512,
+        ),
+        host_tables=(engram_l1,),
+    )
+    with running_workbench_server(profile) as (bound_host, bound_port):
+        ced_body = post_json_ok(
+            bound_host,
+            bound_port,
+            "/api/advise",
+            {
+                "phase": "prefill",
+                "batch": 8,
+                "isl": 4096,
+                "tp": 1,
+                "dp": 8,
+                "execution": "ced",
+                "host_table_hbm_overrides": {"engram_l1": True},
+            },
+        )
+        ced_report = _expect_dict(ced_body["report"])
+        ced_scopes = {
+            str(item["scope"]): item
+            for item in cast("list[dict[str, object]]", ced_report["scopes"])
+        }
+        assert not ced_scopes["whole_step"]["feasible"]
+        expected_ced_two_groups = 2
+        assert ced_scopes["layer_group"]["ops_per_step"] == expected_ced_two_groups
+
+        full_body = post_json_ok(
+            bound_host,
+            bound_port,
+            "/api/advise",
+            {
+                "phase": "prefill",
+                "batch": 8,
+                "isl": 4096,
+                "tp": 1,
+                "dp": 8,
+                "execution": "full",
+                "host_table_hbm_overrides": {"engram_l1": True},
+            },
+        )
+        full_report = _expect_dict(full_body["report"])
+        full_scopes = {
+            str(item["scope"]): item
+            for item in cast("list[dict[str, object]]", full_report["scopes"])
+        }
+        assert full_scopes["whole_step"]["feasible"]
+        assert cast("float", ced_scopes["per_op"]["compute_us"]) < cast(
+            "float", full_scopes["per_op"]["compute_us"]
+        )
+
+        status_invalid_execution, _ = post_json(
+            bound_host, bound_port, "/api/advise", {"execution": "invalid_mode"}
+        )
+        assert status_invalid_execution == HTTP_STATUS_BAD_REQUEST
+        status_invalid_overrides, _ = post_json(
+            bound_host,
+            bound_port,
+            "/api/advise",
+            {"host_table_hbm_overrides": {"engram_l1": "not_bool"}},
+        )
+        assert status_invalid_overrides == HTTP_STATUS_BAD_REQUEST
+
+
+def test_workbench_phase_map_and_seed_propagate_execution_and_overrides() -> None:
+    """Verify workbench phase_map and seed preserve execution and HBM overrides."""
+    (
+        profile,
+        tpu7x,
+        ced_override_parallelism,
+        ced_override_sweep,
+        no_override_sweep,
+    ) = build_override_sweep_pair("override-phase-map-test")
+    decode_map = workbench.build_phase_map_payload(
+        profile,
+        tpu7x,
+        ced_override_sweep,
+        options=workbench.PhaseMapOptions(phase="decode"),
+    )
+    decode_cells = decode_map["cells"]
+    assert isinstance(decode_cells, list)
+    assert decode_cells[0]["recommended_scope"] == "whole_step"
+    decode_no_override_map = workbench.build_phase_map_payload(
+        profile,
+        tpu7x,
+        no_override_sweep,
+        options=workbench.PhaseMapOptions(phase="decode"),
+    )
+    decode_no_override_cells = decode_no_override_map["cells"]
+    assert isinstance(decode_no_override_cells, list)
+    assert decode_no_override_cells[0]["recommended_scope"] != "whole_step"
+
+    prefill_ced_map = workbench.build_phase_map_payload(
+        profile,
+        tpu7x,
+        ced_override_sweep,
+        options=workbench.PhaseMapOptions(phase="prefill"),
+    )
+    prefill_full_sweep = dataclasses.replace(
+        ced_override_sweep,
+        parallelism=dataclasses.replace(ced_override_parallelism, execution="full"),
+    )
+    prefill_full_map = workbench.build_phase_map_payload(
+        profile,
+        tpu7x,
+        prefill_full_sweep,
+        options=workbench.PhaseMapOptions(phase="prefill"),
+    )
+    prefill_ced_cells = prefill_ced_map["cells"]
+    prefill_full_cells = prefill_full_map["cells"]
+    assert isinstance(prefill_ced_cells, list)
+    assert isinstance(prefill_full_cells, list)
+    assert prefill_ced_cells[0]["recommended_scope"] != "whole_step"
+    assert prefill_full_cells[0]["recommended_scope"] == "whole_step"
+
+    dp32_sweep = dataclasses.replace(
+        ced_override_sweep,
+        parallelism=dataclasses.replace(ced_override_parallelism, dp=32),
+        regimes=(),
+    )
+    seed = workbench.build_workbench_seed(profile, tpu7x, dp32_sweep)
+    seed_phase_map = seed["phase_map"]
+    assert isinstance(seed_phase_map, dict)
+    assert seed_phase_map["cells"]
+
+
+def test_serve_cli_flags_and_help_expose_execution_and_host_tables() -> None:
+    """Verify serve CLI parser accepts and documents execution and table flags."""
+    main_options_help = " ".join(
+        cli.build_parser().format_help().partition("\noptions:\n")[2].split()
+    )
+    assert (
+        "--host-table-hbm HOST_TABLE_HBM "
+        "Override host-table HBM residency as <table_name>=hbm|cpu; pass repeatedly"
+        in main_options_help
+    )
+
+    serve_parser = cli.build_serve_arg_parser()
+    parsed_serve = serve_parser.parse_args(
+        ["--execution", "ced", "--host-table-hbm", "engram_l1=true"]
+    )
+    assert parsed_serve.execution == "ced"
+    assert parsed_serve.host_table_hbm == ["engram_l1=true"]
+
+    serve_options_help = " ".join(
+        serve_parser.format_help().partition("\noptions:\n")[2].split()
+    )
+    assert "--execution {full,ced}" in serve_options_help
+    assert "Step execution mode" in serve_options_help
+    assert (
+        "--host-table-hbm HOST_TABLE_HBM "
+        "Override host-table HBM residency as <table_name>=hbm|cpu; pass repeatedly"
+        in serve_options_help
+    )
+
+
+def test_phase_map_uses_map_phase_for_effective_pcp() -> None:
+    """Verify phase map scales prefill chunk by target phase effective PCP."""
+    tp_ranks = 8
+    pcp_ranks = 4
+    first_token_tick = workbench.PHASE_PREFILL_TOKEN_GRID[0]
+    first_context_tick = workbench.PHASE_CONTEXT_GRID[0]
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    sweep = advisor.advise_regimes(
+        profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(tp=tp_ranks, pcp=pcp_ranks),
+    )
+    decode_ref = make_workload("decode", tp=tp_ranks, pcp=pcp_ranks, dp=1, ep=1)
+    prefill_ref = dataclasses.replace(decode_ref, phase="prefill")
+    map_from_decode_ref = workbench.build_phase_map_payload(
+        profile,
+        chip_spec,
+        sweep,
+        options=workbench.PhaseMapOptions(phase="prefill", base_workload=decode_ref),
+    )
+    map_from_prefill_ref = workbench.build_phase_map_payload(
+        profile,
+        chip_spec,
+        sweep,
+        options=workbench.PhaseMapOptions(phase="prefill", base_workload=prefill_ref),
+    )
+    scaled_report = advisor.advise(
+        profile,
+        dataclasses.replace(
+            prefill_ref,
+            batch=decode_ref.dp,
+            isl=max(first_token_tick * pcp_ranks, first_context_tick),
+            context=first_context_tick,
+            chunk_size=first_token_tick * pcp_ranks,
+        ),
+        chip_spec,
+    )
+    unscaled_report = advisor.advise(
+        profile,
+        dataclasses.replace(
+            prefill_ref,
+            batch=decode_ref.dp,
+            isl=max(first_token_tick, first_context_tick),
+            context=first_context_tick,
+            chunk_size=first_token_tick,
+        ),
+        chip_spec,
+    )
+    assert scaled_report.recommended_scope != unscaled_report.recommended_scope
+    assert map_from_decode_ref["cells"] == map_from_prefill_ref["cells"]
+    first_cell = cast("list[dict[str, object]]", map_from_decode_ref["cells"])[0]
+    assert first_cell["recommended_scope"] == scaled_report.recommended_scope
+    assert first_cell["verdict"] == scaled_report.verdict
+    assert first_cell["core_support"] == scaled_report.core_support
+
+
+@dataclasses.dataclass(frozen=True)
+class ServeAdviseExpectation:
+    """Expected behavior for one `POST /api/advise` HTTP request."""
+
+    request: dict[str, object]
+    expected_payload: object | None = None
+    expected_hbm_fits: bool | None = None
+    expected_hbm_used_gb: float | None = None
+    expected_whole_feasible: bool | None = None
+    expected_layer_group_ops: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ServePhaseMapExpectation:
+    """Expected behavior for one `POST /api/phase_map` HTTP request."""
+
+    request: dict[str, object]
+    expected_cells: object
+    disallowed_cells: object | None = None
+    cell_fit_check: tuple[int, int, bool] | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ServeScenario:
+    """End-to-end workbench server precedence and inheritance scenario."""
+
+    profile: models.ModelProfile
+    base_workload: specs.WorkloadSpec | None = None
+    advise_checks: tuple[ServeAdviseExpectation, ...] = ()
+    phase_map_checks: tuple[ServePhaseMapExpectation, ...] = ()
+    hbm_lt_pairs: tuple[tuple[int, int], ...] = ()
+
+
+def _build_serve_inherits_sweep_defaults_scenario(
+    monkeypatch: pytest.MonkeyPatch,
+) -> ServeScenario:
+    """Build scenario verifying serve inherits distinct decode/prefill defaults."""
+    prefill_batch = 8
+    prefill_isl = 4096
+    ep_ranks = 8
+    dp_ranks = 8
+    expected_groups = 2
+    engram_l1 = build_engram_host_table(table_bytes_total=20_000_000_000)
+    profile = build_host_table_profile(
+        "preset-server-defaults-test",
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1024.0,
+            select_tokens=512,
+        ),
+        host_tables=(engram_l1,),
+    )
+    decode_layout = advisor.ParallelLayout(
+        tp=8,
+        ep=ep_ranks,
+        dp=1,
+        execution="full",
+        host_table_hbm_overrides=(("engram_l1", False),),
+    )
+    prefill_layout = advisor.ParallelLayout(
+        tp=1,
+        ep=ep_ranks,
+        dp=dp_ranks,
+        execution="ced",
+        host_table_hbm_overrides=(("engram_l1", True),),
+    )
+    preset = models.DeploymentPreset(decode=decode_layout, prefill=prefill_layout)
+    monkeypatch.setitem(models.DEPLOYMENT_PRESETS, profile.name, preset)
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    sweep = advisor.advise_regimes(profile, chip_spec)
+    seed = workbench.build_workbench_seed(profile, chip_spec, sweep)
+    seed_phase_map = cast("dict[str, object]", seed["phase_map"])
+    expected_prefill_map = workbench.build_phase_map_payload(
+        profile,
+        chip_spec,
+        sweep,
+        options=workbench.PhaseMapOptions(phase="prefill"),
+    )
+    expected_workload = make_workload(
+        "prefill",
+        batch=prefill_batch,
+        isl=prefill_isl,
+        tp=prefill_layout.tp,
+        dp=prefill_layout.dp,
+        ep=prefill_layout.ep,
+    ).with_layout(preset.prefill)
+    expected_payload = json_roundtrip(
+        workbench.evaluate_workbench_payload(profile, expected_workload, chip_spec)
+    )
+    base_advise_req: dict[str, object] = {
+        "phase": "prefill",
+        "batch": prefill_batch,
+        "isl": prefill_isl,
+    }
+    return ServeScenario(
+        profile=profile,
+        advise_checks=(
+            ServeAdviseExpectation(
+                request=base_advise_req,
+                expected_payload=expected_payload,
+                expected_whole_feasible=False,
+                expected_layer_group_ops=expected_groups,
+            ),
+            ServeAdviseExpectation(
+                request={**base_advise_req, "execution": "full"},
+                expected_whole_feasible=True,
+            ),
+            ServeAdviseExpectation(
+                request={
+                    **base_advise_req,
+                    "execution": "full",
+                    "host_table_hbm_overrides": {"engram_l1": False},
+                },
+            ),
+        ),
+        phase_map_checks=(
+            ServePhaseMapExpectation(
+                request={"phase": "decode"},
+                expected_cells=json_roundtrip(seed_phase_map["cells"]),
+            ),
+            ServePhaseMapExpectation(
+                request={"phase": "prefill"},
+                expected_cells=json_roundtrip(expected_prefill_map["cells"]),
+            ),
+        ),
+        hbm_lt_pairs=((2, 1),),
+    )
+
+
+def _build_serve_kv_page_size_scenario(
+    _monkeypatch: pytest.MonkeyPatch,
+) -> ServeScenario:
+    """Build scenario verifying serve preserves base_workload.kv_page_size."""
+    tp_ranks = 8
+    batch_size = 512
+    isl_tokens = 4096
+    small_page_size = constants.TURBOQUANT_SUPPORTED_PAGE_SIZES[0]
+    default_page_size = constants.TURBOQUANT_DEFAULT_PAGE_SIZE
+    _, kv_profile = build_tp_flip_profiles()
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    base_req = make_workload(
+        "decode",
+        batch=batch_size,
+        isl=isl_tokens,
+        context=isl_tokens,
+        tp=tp_ranks,
+        ep=1,
+    )
+    expected_small = workbench.evaluate_workbench_payload(
+        kv_profile,
+        dataclasses.replace(base_req, kv_page_size=small_page_size),
+        chip_spec,
+    )
+    expected_default = workbench.evaluate_workbench_payload(
+        kv_profile,
+        dataclasses.replace(base_req, kv_page_size=default_page_size),
+        chip_spec,
+    )
+    small_report = cast("dict[str, object]", expected_small["report"])
+    default_report = cast("dict[str, object]", expected_default["report"])
+    assert small_report["hbm_fits"] is False
+    assert default_report["hbm_fits"] is True
+
+    small_sweep = advisor.advise_regimes(
+        kv_profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(
+            tp=tp_ranks,
+            base_workload=make_workload(kv_page_size=small_page_size),
+        ),
+    )
+    default_sweep = advisor.advise_regimes(
+        kv_profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(
+            tp=tp_ranks,
+            base_workload=make_workload(kv_page_size=default_page_size),
+        ),
+    )
+    small_seed = workbench.build_workbench_seed(kv_profile, chip_spec, small_sweep)
+    default_seed = workbench.build_workbench_seed(kv_profile, chip_spec, default_sweep)
+    small_seed_cells = cast("dict[str, object]", small_seed["phase_map"])["cells"]
+    default_seed_cells = cast("dict[str, object]", default_seed["phase_map"])["cells"]
+    advise_req: dict[str, object] = {
+        "phase": "decode",
+        "batch": batch_size,
+        "isl": isl_tokens,
+        "context": isl_tokens,
+        "tp": tp_ranks,
+        "ep": 1,
+    }
+    return ServeScenario(
+        profile=kv_profile,
+        base_workload=make_workload(kv_page_size=small_page_size),
+        advise_checks=(
+            ServeAdviseExpectation(
+                request=advise_req,
+                expected_hbm_fits=False,
+                expected_hbm_used_gb=cast("float", small_report["hbm_used_gb"]),
+            ),
+            ServeAdviseExpectation(
+                request={**advise_req, "kv_page_size": default_page_size},
+                expected_hbm_fits=True,
+                expected_hbm_used_gb=cast("float", default_report["hbm_used_gb"]),
+            ),
+        ),
+        phase_map_checks=(
+            ServePhaseMapExpectation(
+                request={"phase": "decode", "tp": tp_ranks, "ep": 1},
+                expected_cells=small_seed_cells,
+                disallowed_cells=default_seed_cells,
+                cell_fit_check=(isl_tokens, batch_size, False),
+            ),
+        ),
+    )
+
+
+def _build_serve_prefill_layout_defaults_scenario(
+    monkeypatch: pytest.MonkeyPatch,
+) -> ServeScenario:
+    """Build scenario verifying prefill /api/advise uses prefill_parallelism."""
+    engram_l1 = build_engram_host_table()
+    profile = build_host_table_profile(
+        "distinct-decode-prefill-preset",
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1024.0,
+            select_tokens=512,
+        ),
+        host_tables=(engram_l1,),
+    )
+    preset = models.DeploymentPreset(
+        decode=advisor.ParallelLayout(
+            tp=1,
+            ep=8,
+            dp=8,
+            execution="ced",
+            host_table_hbm_overrides=(("engram_l1", True),),
+        ),
+        prefill=advisor.ParallelLayout(
+            tp=1,
+            ep=8,
+            dp=8,
+            pcp=2,
+            execution="full",
+            host_table_hbm_overrides=(("engram_l1", False),),
+        ),
+    )
+    monkeypatch.setitem(models.DEPLOYMENT_PRESETS, profile.name, preset)
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    seed = workbench.build_workbench_seed(
+        profile, chip_spec, advisor.advise_regimes(profile, chip_spec)
+    )
+    regimes_list = cast("list[dict[str, object]]", seed["regimes"])
+    evals_list = cast("list[dict[str, object]]", seed["regime_evals"])
+    prefill_index = next(
+        idx
+        for idx, item in enumerate(regimes_list)
+        if str(item["label"]).startswith("Long Prefill")
+    )
+    prefill_workload = cast(
+        "dict[str, object]", regimes_list[prefill_index]["workload"]
+    )
+    return ServeScenario(
+        profile=profile,
+        advise_checks=(
+            ServeAdviseExpectation(
+                request={
+                    "phase": "prefill",
+                    "batch": prefill_workload["batch"],
+                    "isl": prefill_workload["isl"],
+                    "osl": prefill_workload["osl"],
+                    "context": prefill_workload["context"],
+                    "tp": preset.prefill.tp,
+                    "ep": preset.prefill.ep,
+                    "dp": preset.prefill.dp,
+                    "pcp": preset.prefill.pcp,
+                    "moe_mode": prefill_workload["moe_mode"],
+                    "batch_explicit": True,
+                    "moe_mode_explicit": True,
+                },
+                expected_payload=json_roundtrip(evals_list[prefill_index]),
+            ),
+        ),
+    )
+
+
+def _build_serve_three_layer_precedence_scenario(
+    monkeypatch: pytest.MonkeyPatch,
+) -> ServeScenario:
+    """Build scenario verifying body > base_workload > preset and {} clear."""
+    small_page_size = constants.TURBOQUANT_SUPPORTED_PAGE_SIZES[0]
+    table_a = build_engram_host_table(
+        name="table_a", layers=(1,), table_bytes_total=2_000_000_000
+    )
+    table_b = build_engram_host_table(
+        name="table_b", layers=(2,), table_bytes_total=4_000_000_000
+    )
+    table_c = build_engram_host_table(
+        name="table_c", layers=(3,), table_bytes_total=8_000_000_000
+    )
+    profile = dataclasses.replace(
+        build_host_table_profile(
+            "three-layer-precedence-profile",
+            ced_boundary=20,
+            sparse_attn=make_sparse_spec(
+                kind="csa",
+                window_tokens=128,
+                window_bytes_per_token=1024.0,
+                select_tokens=512,
+            ),
+            host_tables=(table_a, table_b, table_c),
+        ),
+        kv_dtype="turboquant_4bit_nc",
+    )
+    shared_layout = advisor.ParallelLayout(
+        tp=1,
+        ep=8,
+        dp=8,
+        execution="ced",
+        host_table_hbm_overrides=(("table_a", True), ("table_b", True)),
+    )
+    preset = models.DeploymentPreset(decode=shared_layout, prefill=shared_layout)
+    monkeypatch.setitem(models.DEPLOYMENT_PRESETS, profile.name, preset)
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    base_workload = make_workload(
+        host_table_hbm_overrides=(("table_b", False), ("table_c", True)),
+        kv_page_size=small_page_size,
+    )
+    request_base = make_workload(
+        "prefill",
+        batch=8,
+        isl=4096,
+        tp=1,
+        ep=8,
+        dp=8,
+        kv_page_size=small_page_size,
+    )
+    expected_three_layer = json_roundtrip(
+        workbench.evaluate_workbench_payload(
+            profile,
+            dataclasses.replace(
+                request_base,
+                host_table_hbm_overrides=(("table_b", True), ("table_c", True)),
+            ).with_layout(preset.prefill),
+            chip_spec,
+        )
+    )
+    expected_cleared = json_roundtrip(
+        workbench.evaluate_workbench_payload(
+            profile,
+            dataclasses.replace(request_base, host_table_hbm_overrides=()).with_layout(
+                preset.prefill
+            ),
+            chip_spec,
+        )
+    )
+    base_body: dict[str, object] = {
+        "phase": "prefill",
+        "batch": 8,
+        "isl": 4096,
+        "tp": 1,
+        "ep": 8,
+        "dp": 8,
+    }
+    return ServeScenario(
+        profile=profile,
+        base_workload=base_workload,
+        advise_checks=(
+            ServeAdviseExpectation(
+                request={**base_body, "host_table_hbm_overrides": {"table_b": True}},
+                expected_payload=expected_three_layer,
+            ),
+            ServeAdviseExpectation(
+                request={**base_body, "host_table_hbm_overrides": {}},
+                expected_payload=expected_cleared,
+            ),
+        ),
+        hbm_lt_pairs=((1, 0),),
+    )
+
+
+def _assert_serve_advise_expectation(
+    host: str, port: int, expectation: ServeAdviseExpectation
+) -> dict[str, object]:
+    """Send `/api/advise` POST and verify payload, fit, and scope assertions."""
+    body = post_json_ok(host, port, "/api/advise", expectation.request)
+    if expectation.expected_payload is not None:
+        assert body == expectation.expected_payload
+    report_dict = cast("dict[str, object]", body["report"])
+    if expectation.expected_hbm_fits is not None:
+        assert report_dict["hbm_fits"] is expectation.expected_hbm_fits
+    if expectation.expected_hbm_used_gb is not None:
+        assert report_dict["hbm_used_gb"] == expectation.expected_hbm_used_gb
+    scopes = {
+        str(item["scope"]): item
+        for item in cast("list[dict[str, object]]", report_dict["scopes"])
+    }
+    if expectation.expected_whole_feasible is not None:
+        assert scopes["whole_step"]["feasible"] is expectation.expected_whole_feasible
+    if expectation.expected_layer_group_ops is not None:
+        assert (
+            scopes["layer_group"]["ops_per_step"]
+            == expectation.expected_layer_group_ops
+        )
+    return body
+
+
+def _assert_serve_phase_map_expectation(
+    host: str, port: int, expectation: ServePhaseMapExpectation
+) -> None:
+    """Send `/api/phase_map` POST and verify cell parity and fit invariants."""
+    body = post_json_ok(host, port, "/api/phase_map", expectation.request)
+    assert body["cells"] == expectation.expected_cells
+    if expectation.disallowed_cells is not None:
+        assert body["cells"] != expectation.disallowed_cells
+    if expectation.cell_fit_check is not None:
+        context_val, tokens_val, expected_fit = expectation.cell_fit_check
+        target_cell = next(
+            cell
+            for cell in cast("list[dict[str, object]]", body["cells"])
+            if cell["context"] == context_val and cell["tokens"] == tokens_val
+        )
+        assert target_cell["hbm_fits"] is expected_fit
+
+
+SERVE_SCENARIO_BUILDERS: dict[str, Callable[[pytest.MonkeyPatch], ServeScenario]] = {
+    "inherits_sweep_defaults_without_base_workload": (
+        _build_serve_inherits_sweep_defaults_scenario
+    ),
+    "preserves_base_workload_kv_page_size": _build_serve_kv_page_size_scenario,
+    "prefill_uses_prefill_layout_defaults": (
+        _build_serve_prefill_layout_defaults_scenario
+    ),
+    "three_layer_precedence_and_empty_dict_clear": (
+        _build_serve_three_layer_precedence_scenario
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "scenario_key",
+    list(SERVE_SCENARIO_BUILDERS),
+)
+def test_serve_json_precedence_and_layout_inheritance(
+    scenario_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify serve JSON/HTTP precedence, seed parity, and layout inheritance."""
+    scenario = SERVE_SCENARIO_BUILDERS[scenario_key](monkeypatch)
+    with running_workbench_server(
+        scenario.profile, base_workload=scenario.base_workload
+    ) as (host, port):
+        advise_bodies = [
+            _assert_serve_advise_expectation(host, port, expectation)
+            for expectation in scenario.advise_checks
+        ]
+        for phase_map_check in scenario.phase_map_checks:
+            _assert_serve_phase_map_expectation(host, port, phase_map_check)
+        for lower_idx, higher_idx in scenario.hbm_lt_pairs:
+            lower_report = cast("dict[str, object]", advise_bodies[lower_idx]["report"])
+            higher_report = cast(
+                "dict[str, object]", advise_bodies[higher_idx]["report"]
+            )
+            assert cast("float", lower_report["hbm_used_gb"]) < cast(
+                "float", higher_report["hbm_used_gb"]
+            )
+
+
+def test_workload_spec_from_serialized_keeps_pins_and_unset_inherits() -> None:
+    """Verify serialized workload parsing preserves equal pins, `()`, and `None`."""
+    ced_hbm_layout = advisor.ParallelLayout(
+        tp=1,
+        ep=8,
+        dp=8,
+        execution="ced",
+        host_table_hbm_overrides=(("engram_l1", True),),
+    )
+    full_cpu_layout = advisor.ParallelLayout(
+        tp=1,
+        ep=8,
+        dp=8,
+        execution="full",
+        host_table_hbm_overrides=(("engram_l1", False),),
+    )
+    pinned_same_payload: dict[str, object] = {
+        "phase": "decode",
+        "execution": "ced",
+        "layout_execution": "ced",
+        "host_table_hbm_overrides": [["engram_l1", True]],
+        "layout_host_table_hbm_overrides": [["engram_l1", True]],
+    }
+    pinned_spec = specs.workload_spec_from_serialized(pinned_same_payload)
+    assert pinned_spec.execution == "ced"
+    assert pinned_spec.host_table_hbm_overrides == (("engram_l1", True),)
+    relaid_pinned = pinned_spec.with_layout(full_cpu_layout)
+    assert relaid_pinned.effective_execution == "ced"
+    assert relaid_pinned.effective_host_table_hbm_overrides == (("engram_l1", True),)
+
+    inherited_payload: dict[str, object] = {
+        "phase": "decode",
+        "execution": None,
+        "layout_execution": "ced",
+        "host_table_hbm_overrides": None,
+        "layout_host_table_hbm_overrides": [["engram_l1", True]],
+    }
+    inherited_spec = specs.workload_spec_from_serialized(inherited_payload)
+    assert inherited_spec.execution is None
+    assert inherited_spec.host_table_hbm_overrides is None
+    relaid_inherited = inherited_spec.with_layout(full_cpu_layout)
+    assert relaid_inherited.effective_execution == "full"
+    assert relaid_inherited.effective_host_table_hbm_overrides == (
+        ("engram_l1", False),
+    )
+
+    cleared_payload: dict[str, object] = {
+        "phase": "decode",
+        "execution": "full",
+        "layout_execution": "ced",
+        "host_table_hbm_overrides": [],
+        "layout_host_table_hbm_overrides": [["engram_l1", True]],
+    }
+    cleared_spec = specs.workload_spec_from_serialized(cleared_payload)
+    assert cleared_spec.execution == "full"
+    assert cleared_spec.host_table_hbm_overrides == ()
+    relaid_cleared = cleared_spec.with_layout(ced_hbm_layout)
+    assert relaid_cleared.effective_execution == "full"
+    assert relaid_cleared.effective_host_table_hbm_overrides == ()
+
+    override_payload: dict[str, object] = {
+        "phase": "decode",
+        "execution": "full",
+        "layout_execution": "ced",
+        "host_table_hbm_overrides": [["engram_l1", False]],
+        "layout_host_table_hbm_overrides": [["engram_l1", True]],
+    }
+    override_spec = specs.workload_spec_from_serialized(override_payload)
+    assert override_spec.host_table_hbm_overrides == (("engram_l1", False),)
+    assert override_spec.with_layout(
+        ced_hbm_layout
+    ).effective_host_table_hbm_overrides == (("engram_l1", False),)
+
+
+@pytest.mark.parametrize(
+    ("bad_payload", "expected_pattern"),
+    [
+        pytest.param(
+            {"execution": "bogus"},
+            "Unsupported execution: 'bogus'",
+            id="execution-bogus",
+        ),
+        pytest.param(
+            {"kv_page_size": 0},
+            r"WorkloadSpec\.kv_page_size must be >= 1, got 0",
+            id="kv_page_size-zero",
+        ),
+        pytest.param(
+            {"kv_page_size": -1},
+            r"WorkloadSpec\.kv_page_size must be >= 1, got -1",
+            id="kv_page_size-neg1",
+        ),
+        pytest.param(
+            {"kv_page_size": True},
+            "kv_page_size must be an integer, got bool",
+            id="kv_page_size-bool",
+        ),
+    ],
+)
+def test_workload_spec_from_serialized_rejects_invalid_override_fields(
+    bad_payload: dict[str, object],
+    expected_pattern: str,
+) -> None:
+    """Verify serialized workload parsing rejects invalid execution or page size."""
+    with pytest.raises(errors.MegakernelConfigError, match=expected_pattern):
+        specs.workload_spec_from_serialized(bad_payload)
+
+
+def test_serve_phase_map_prefill_inherits_prefill_parallelism_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /api/phase_map inherits distinct prefill_parallelism layout and mesh."""
+    engram_table = build_engram_host_table(
+        table_bytes_total=1024 * 1024**3,
+        h2d_bytes_per_token=1024.0,
+    )
+    profile = build_host_table_profile(
+        "serve-phase-map-prefill-layout",
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=2 * 4 * 128 * 2.0,
+            window_layers=tuple(range(40)),
+            select_tokens=512,
+            index_heads=8,
+            index_dim=128,
+        ),
+        host_tables=(engram_table,),
+    )
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    base_sweep = advisor.advise_regimes(
+        profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(tp=8, dp=1, ep=8),
+    )
+    decode_layout = dataclasses.replace(
+        base_sweep.parallelism,
+        tp=8,
+        ep=8,
+        dp=1,
+        execution="full",
+        host_table_hbm_overrides=(),
+    )
+    prefill_layout = dataclasses.replace(
+        base_sweep.parallelism,
+        tp=1,
+        ep=8,
+        dp=8,
+        execution="ced",
+        host_table_hbm_overrides=(("engram_l1", True),),
+    )
+    patched_sweep = dataclasses.replace(
+        base_sweep,
+        parallelism=decode_layout,
+        prefill_parallelism=prefill_layout,
+    )
+
+    def _fixed_advise_regimes(
+        *_args: object, **_kwargs: object
+    ) -> advisor.AdvisorSweepReport:
+        """Return sweep with distinct decode and prefill default layouts."""
+        return patched_sweep
+
+    monkeypatch.setattr(serve, "advise_regimes", _fixed_advise_regimes)
+    base_workload = make_workload("prefill")
+    with running_workbench_server(profile, base_workload=base_workload) as (
+        host,
+        port,
+    ):
+        prefill_map = post_json_ok(
+            host,
+            port,
+            "/api/phase_map",
+            {"phase": "prefill"},
+        )
+        decode_map = post_json_ok(
+            host,
+            port,
+            "/api/phase_map",
+            {"phase": "decode"},
+        )
+        prefill_advise = post_json_ok(
+            host,
+            port,
+            "/api/advise",
+            {"phase": "prefill", "batch": 8, "isl": 4096},
+        )
+    prefill_cells = cast("list[dict[str, object]]", prefill_map["cells"])
+    decode_cells = cast("list[dict[str, object]]", decode_map["cells"])
+    assert prefill_cells
+    assert decode_cells
+    assert all(cell["hbm_fits"] is False for cell in prefill_cells)
+    assert all(cell["hbm_fits"] is True for cell in decode_cells)
+    assert all(cell["batch"] == prefill_layout.dp for cell in prefill_cells)
+    assert _expect_dict(prefill_advise["report"])["layout"] == "DP8 x EP8"
+
+
+def _assert_override_serialization_and_pcp_eff_ctx(
+    ced_profile: advisor.ModelProfile,
+    tpu7x: advisor.ChipSpec,
+    sweep: advisor.AdvisorSweepReport,
+) -> None:
+    """Assert host override preservation, distinct ceilings, and PCP eff ctx."""
+    pinned_reordered = specs.workload_spec_from_serialized(
+        {
+            "phase": "decode",
+            "execution": "ced",
+            "layout_execution": "ced",
+            "host_table_hbm_overrides": [["table_b", False], ["table_a", True]],
+            "layout_host_table_hbm_overrides": [
+                ["table_a", True],
+                ["table_b", False],
+            ],
+        }
+    )
+    assert dict(pinned_reordered.host_table_hbm_overrides or ()) == {
+        "table_a": True,
+        "table_b": False,
+    }
+
+    partial_spec = specs.workload_spec_from_serialized(
+        {
+            "phase": "decode",
+            "execution": "full",
+            "layout_execution": "ced",
+            "host_table_hbm_overrides": [["table_b", False]],
+            "layout_host_table_hbm_overrides": [
+                ["table_a", True],
+                ["table_b", False],
+            ],
+        }
+    )
+    assert partial_spec.host_table_hbm_overrides == (("table_b", False),)
+    new_layout = advisor.ParallelLayout(
+        tp=1,
+        ep=8,
+        dp=8,
+        execution="full",
+        host_table_hbm_overrides=(("table_a", False), ("table_b", True)),
+    )
+    relaid_overrides = dict(
+        partial_spec.with_layout(new_layout).effective_host_table_hbm_overrides
+    )
+    assert relaid_overrides == {
+        "table_a": False,
+        "table_b": False,
+    }
+    assert sweep.regimes[0].workload["host_table_hbm_overrides"] == [["table_b", False]]
+
+    ced_mixed_sweep = advisor.advise_regimes(
+        ced_profile,
+        tpu7x,
+        options=advisor.RegimeSweepOptions(
+            tp=1,
+            dp=8,
+            ep=8,
+            base_workload=make_workload(
+                execution="ced",
+                host_table_hbm_overrides=(("table_a", True), ("table_b", True)),
+            ),
+        ),
+    )
+    dot_svg = report.render_regime_dot_plot_svg(ced_mixed_sweep)
+    assert "whole_step / layer_group scratchpad ceiling" not in dot_svg
+    assert "whole_step scratchpad ceiling" in dot_svg
+    assert "layer_group scratchpad ceiling" in dot_svg
+    layer_group_color = constants.SCOPE_MARKS["layer_group"][0]
+    whole_step_color = constants.SCOPE_MARKS["whole_step"][0]
+    assert f'stroke="{layer_group_color}"' in dot_svg
+    assert f'stroke="{whole_step_color}"' in dot_svg
+
+    pcp_base = make_workload("prefill", tp=4, ep=8, dp=2, pcp=2)
+    qwen_profile = advisor.resolve_model_profile("qwen3.5-397b")
+    qwen_sweep = advisor.advise_regimes(qwen_profile, tpu7x)
+    pcp_map = workbench.build_phase_map_payload(
+        qwen_profile,
+        tpu7x,
+        qwen_sweep,
+        options=workbench.PhaseMapOptions(
+            phase="prefill", base_workload=pcp_base, include_bucket_schedule=False
+        ),
+    )
+    target_cell = next(
+        _expect_dict(cell)
+        for cell in _expect_list(pcp_map["cells"])
+        if _expect_dict(cell)["context"] == workbench.PHASE_CONTEXT_GRID[0]
+        and _expect_dict(cell)["tokens"] == workbench.PHASE_PREFILL_TOKEN_GRID[1]
+    )
+    assert target_cell["context"] == workbench.PHASE_CONTEXT_GRID[0]
+    expected_chunk = workbench.PHASE_PREFILL_TOKEN_GRID[1] * 2
+    assert target_cell["chunk_size"] == expected_chunk
+    assert target_cell["effective_context"] == expected_chunk
+    reproduced = advisor.advise(
+        qwen_profile,
+        dataclasses.replace(
+            pcp_base,
+            batch=cast("int", target_cell["batch"]),
+            isl=cast("int", target_cell["isl"]),
+            context=cast("int", target_cell["effective_context"]),
+            chunk_size=cast("int", target_cell["chunk_size"]),
+            spec_tokens=cast("int", target_cell["spec_tokens"]),
+        ),
+        tpu7x,
+    )
+    assert reproduced.effective_context == target_cell["effective_context"]
+    assert reproduced.active_tokens == target_cell["active_tokens"]
+    assert reproduced.recommended_scope == target_cell["recommended_scope"]
+
+
+def test_workbench_roundtrips_execution_host_table_controls_and_layer_group_color() -> (
+    None
+):
+    """Verify UI execution/table controls, dict overrides, ceiling colors, eff ctx."""
+    table_a = build_engram_host_table(
+        name="table_a", layers=(1,), table_bytes_total=2_000_000_000
+    )
+    table_b = build_engram_host_table(
+        name="table_b", layers=(2,), table_bytes_total=4_000_000_000
+    )
+    ced_profile = dataclasses.replace(
+        build_host_table_profile(
+            "exec-table-ui-roundtrip-check",
+            ced_boundary=20,
+            sparse_attn=make_sparse_spec(
+                kind="csa",
+                window_tokens=128,
+                window_bytes_per_token=1024.0,
+                select_tokens=512,
+            ),
+            host_tables=(table_a, table_b),
+        ),
+        kv_dtype="turboquant_4bit_nc",
+    )
+    tpu7x = advisor.resolve_chip_spec("tpu7x")
+    base_wl = make_workload(
+        execution="ced",
+        host_table_hbm_overrides=(("table_b", False),),
+        kv_page_size=constants.TURBOQUANT_SUPPORTED_PAGE_SIZES[0],
+    )
+    sweep = advisor.advise_regimes(
+        ced_profile,
+        tpu7x,
+        options=advisor.RegimeSweepOptions(
+            tp=1,
+            dp=8,
+            ep=8,
+            base_workload=base_wl,
+        ),
+    )
+
+    wb_html = workbench.render_workbench_html(ced_profile, tpu7x, sweep)
+    assert 'id="ctl-execution"' in wb_html
+    assert 'id="ctl-kv-page-size"' in wb_html
+    assert 'data-host-table="table_a"' in wb_html
+    assert 'data-host-table="table_b"' in wb_html
+
+    js_source = assets.load_workbench_js()
+    sync_match = re.search(
+        r"function syncFromRegime\([^)]*\)\s*\{(.*?)\n  \}",
+        js_source,
+        re.DOTALL,
+    )
+    read_match = re.search(
+        r"function readPayload\(\)\s*\{(.*?)\n  \}",
+        js_source,
+        re.DOTALL,
+    )
+    click_match = re.search(
+        r"window\.wbSelectPhaseCell\s*=\s*\([^)]*\)\s*=>\s*\{(.*?)\n  \};",
+        js_source,
+        re.DOTALL,
+    )
+    assert sync_match is not None
+    assert read_match is not None
+    assert click_match is not None
+    sync_body = sync_match.group(1)
+    read_body = read_match.group(1)
+    click_body = click_match.group(1)
+    for token in (
+        "execution",
+        "host_table_hbm_overrides",
+        "kv_page_size",
+        "ctl-execution",
+        "ctl-kv-page-size",
+        "data-host-table",
+    ):
+        assert token in sync_body
+        assert token in read_body
+    assert "effective_context" in click_body
+    seed = workbench.build_workbench_seed(ced_profile, tpu7x, sweep)
+    assert seed["default_kv_page_size"] == constants.TURBOQUANT_DEFAULT_PAGE_SIZE
+    assert "DATA.default_kv_page_size" in js_source
+    _assert_override_serialization_and_pcp_eff_ctx(ced_profile, tpu7x, sweep)
+
+
+def _assert_empty_regimes_and_pcp_eff_ctx_via_gjs(
+    gjs_bin: str,
+    tmp_path: Path,
+    seed: dict[str, object],
+    wb_html: str,
+) -> None:
+    """Verify gjs empty-regime layout sync and phase-cell effective_context dispatch."""
+    js_source = assets.load_workbench_js()
+    empty_seed = json.loads(json.dumps(seed))
+    empty_seed["regimes"] = []
+    empty_seed["regime_evals"] = []
+    empty_driver = tmp_path / "gjs_empty_layout_sync.js"
+    empty_driver.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(empty_seed, wb_html),
+                "const byId = (id) => document.getElementById(id);",
+                js_source,
+                "print(JSON.stringify({",
+                "  tp: byId('ctl-tp').value,",
+                "  execMode: byId('ctl-execution').value,",
+                "}));",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    empty_rendered = json.loads(_run_gjs(gjs_bin, empty_driver))
+    assert empty_rendered["tp"] == "8"
+    layout_axes = _expect_dict(seed["layout_axes"])
+    assert layout_axes["execution"] == "ced"
+    assert empty_rendered["execMode"] == "ced"
+
+    expected_effective_ctx = 2048
+    grid_tokens = 1024
+    pcp_seed = json.loads(json.dumps(seed))
+    pcp_seed["phase_map"] = {
+        "phase": "prefill",
+        "token_grid": [grid_tokens],
+        "context_grid": [grid_tokens],
+        "cells": [
+            {
+                "tokens": grid_tokens,
+                "context": grid_tokens,
+                "effective_context": expected_effective_ctx,
+                "batch": 1,
+                "isl": expected_effective_ctx,
+                "chunk_size": expected_effective_ctx,
+                "spec_tokens": 0,
+                "recommended_scope": "whole_step",
+                "core_ready_scope": "per_op",
+                "core_support": "baseline",
+                "hbm_fits": True,
+                "verdict": "ok",
+            }
+        ],
+    }
+    pcp_driver = tmp_path / "gjs_pcp_eff_ctx.js"
+    pcp_driver.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(pcp_seed, wb_html),
+                "const byId = (id) => document.getElementById(id);",
+                "const fetchedPayloads = [];",
+                "var fetch = async (route, opts) => {",
+                "  fetchedPayloads.push({ route, body: JSON.parse(opts.body) });",
+                "  return { ok: true, json: async () => DATA.default_eval };",
+                "};",
+                js_source,
+                f"window.wbSelectPhaseCell({grid_tokens}, {grid_tokens});",
+                "print(JSON.stringify({",
+                "  ctlCtx: byId('ctl-context').value,",
+                "  fetchedPayloads,",
+                "}));",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    pcp_rendered = json.loads(_run_gjs(gjs_bin, pcp_driver))
+    assert pcp_rendered["ctlCtx"] == str(expected_effective_ctx)
+    adv_calls = [
+        call
+        for call in _expect_list(pcp_rendered["fetchedPayloads"])
+        if _expect_dict(call)["route"] == "/api/advise"
+    ]
+    assert adv_calls
+    assert (
+        _expect_dict(_expect_dict(adv_calls[0])["body"])["context"]
+        == expected_effective_ctx
+    )
+
+
+def test_workbench_js_roundtrips_execution_host_table_controls_via_gjs(
+    tmp_path: Path,
+) -> None:
+    """Verify live gjs executes execution/table controls, empty sync, eff ctx."""
+    gjs_bin = shutil.which("gjs")
+    if gjs_bin is None:
+        pytest.skip("gjs not installed")
+    assert gjs_bin is not None
+    heavy_pcie = build_engram_host_table(
+        name="pcie_engram",
+        layers=(1,),
+        table_bytes_total=64 * 1024**3,
+        h2d_bytes_per_token=20_000_000.0,
+    )
+    extra_tbl = build_engram_host_table(
+        name="extra_tbl", layers=(2,), table_bytes_total=2_000_000_000
+    )
+    profile = dataclasses.replace(
+        build_host_table_profile(
+            "gjs-exec-table-controls-test",
+            ced_boundary=20,
+            sparse_attn=make_sparse_spec(
+                kind="csa",
+                window_tokens=128,
+                window_bytes_per_token=1024.0,
+                select_tokens=512,
+            ),
+            host_tables=(heavy_pcie, extra_tbl),
+        ),
+        kv_dtype="turboquant_4bit_nc",
+    )
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    small_page = constants.TURBOQUANT_SUPPORTED_PAGE_SIZES[0]
+    sweep = advisor.advise_regimes(
+        profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(
+            tp=8,
+            dp=1,
+            base_workload=make_workload(
+                execution="ced",
+                host_table_hbm_overrides=(("extra_tbl", True),),
+                kv_page_size=small_page,
+            ),
+        ),
+    )
+    wb_html = workbench.render_workbench_html(profile, chip_spec, sweep, mode="live")
+    seed_match = ADVISOR_DATA_RE.search(wb_html)
+    assert seed_match is not None
+    seed = json.loads(seed_match.group(1).replace("<\\/", "</"))
+
+    js_source = assets.load_workbench_js()
+    driver_js = tmp_path / "gjs_exec_table_controls.js"
+    large_page = constants.TURBOQUANT_SUPPORTED_PAGE_SIZES[-1]
+    driver_js.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(seed, wb_html),
+                "const byId = (id) => document.getElementById(id);",
+                "const postedControlPayloads = [];",
+                "var fetch = async (_route, opts) => {",
+                "  if (opts && opts.body) {",
+                "    postedControlPayloads.push(JSON.parse(opts.body));",
+                "  }",
+                "  return { ok: true, json: async () => DATA.default_eval };",
+                "};",
+                js_source,
+                "const t1 = mkNode('ctl-host-table-pcie_engram');",
+                "t1.dataset = { hostTable: 'pcie_engram' };",
+                "const t2 = mkNode('ctl-host-table-extra_tbl');",
+                "t2.dataset = { hostTable: 'extra_tbl' };",
+                "document.querySelectorAll = (sel) => {",
+                "  if (sel === '[data-host-table]') return [t1, t2];",
+                "  return [];",
+                "};",
+                "window.wbPinRegime(0, 'A');",
+                "const afterPinExec = byId('ctl-execution').value;",
+                "const afterPinPage = byId('ctl-kv-page-size').value;",
+                "const afterPinT1 = t1.value;",
+                "const afterPinT2 = t2.value;",
+                "byId('ctl-execution').value = 'full';",
+                f"byId('ctl-kv-page-size').value = '{large_page}';",
+                "t1.value = 'true';",
+                "window.wbOnControl();",
+                "const kpiBindTxt = byId('wb-kpi-bind').textContent;",
+                "const kpiBindCls = byId('wb-kpi-bind').className;",
+                "const drawerHtml = byId('wb-deriv-drawer').innerHTML;",
+                "print(JSON.stringify({",
+                "  afterPinExec, afterPinPage, afterPinT1, afterPinT2,",
+                "  postedControlPayloads, kpiBindTxt, kpiBindCls, drawerHtml,",
+                "}));",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rendered = json.loads(_run_gjs(gjs_bin, driver_js))
+    assert rendered["afterPinExec"] == "ced"
+    assert rendered["afterPinPage"] == str(small_page)
+    assert rendered["afterPinT1"] == ""
+    assert rendered["afterPinT2"] == "true"
+    posted_list = _expect_list(rendered["postedControlPayloads"])
+    assert posted_list
+    roundtrip_payload = _expect_dict(posted_list[-1])
+    assert roundtrip_payload["execution"] == "full"
+    assert roundtrip_payload["kv_page_size"] == large_page
+    assert roundtrip_payload["host_table_hbm_overrides"] == {
+        "pcie_engram": True,
+        "extra_tbl": True,
+    }
+    assert rendered["kpiBindTxt"] == "pcie"
+    assert "badge-bind-pcie" in rendered["kpiBindCls"]
+    assert "pcie (PCIe H2D)" in rendered["drawerHtml"]
+    _assert_empty_regimes_and_pcp_eff_ctx_via_gjs(gjs_bin, tmp_path, seed, wb_html)
+
+
+def test_serve_cli_execution_and_host_table_hbm_passes_base_workload(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify `cli serve --execution --host-table-hbm` wires live server defaults."""
+    ced_cfg = make_hf_config(
+        "csa",
+        num_layers=40,
+        ced_boundary=20,
+        sliding_window=128,
+        text_overrides={
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 2560,
+            "ple_conv_kernel_size": 4,
+            "ngram_vocab_size_base": 100_000,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "make_ngram_vocab_size_divisible_by": 128,
+        },
+    )
+    cfg_path = register_synthetic_config(
+        monkeypatch, tmp_path / "cli_serve_cfg", "cli-serve-exec-table-flags", ced_cfg
+    )
+    captured_options: list[serve.WorkbenchServerOptions] = []
+
+    def _capture_and_probe_server(
+        *,
+        model: str | models.ModelProfile,
+        chip: str = constants.DEFAULT_CHIP,
+        options: serve.WorkbenchServerOptions | None = None,
+    ) -> int:
+        """Capture WorkbenchServerOptions and verify live HTTP advise defaults."""
+        assert options is not None
+        captured_options.append(options)
+        server = serve.create_workbench_server(model=model, chip=chip, options=options)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host = str(server.server_address[0])
+            port = server.server_address[1]
+            adv_resp = post_json_ok(
+                host,
+                port,
+                "/api/advise",
+                {"phase": "prefill", "batch": 8, "isl": 4096, "tp": 1, "dp": 8},
+            )
+            rep = _expect_dict(adv_resp["report"])
+            scopes = {
+                str(_expect_dict(item)["scope"]): _expect_dict(item)
+                for item in _expect_list(rep["scopes"])
+            }
+            assert scopes["whole_step"]["feasible"] is False
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5.0)
+        return 0
+
+    monkeypatch.setattr(cli, "run_workbench_server", _capture_and_probe_server)
+    exit_code = cli.main(
+        [
+            "serve",
+            "--config",
+            str(cfg_path),
+            "--port",
+            "0",
+            "--no-browser",
+            "--execution",
+            "ced",
+            "--host-table-hbm",
+            "ple=true",
+        ]
+    )
+    assert exit_code == 0
+    assert len(captured_options) == 1
+    base_wl = captured_options[0].base_workload
+    assert base_wl is not None
+    assert base_wl.execution == "ced"
+    assert base_wl.host_table_hbm_overrides == (("ple", True),)
+
+
+def _build_layout_and_tombstone_test_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> tuple[models.ModelProfile, advisor.DeploymentPreset]:
+    """Build a synthetic host-table profile with decode vs prefill layout presets."""
+    ple_tbl = build_engram_host_table(
+        name="ple_tbl", layers=(1,), table_bytes_total=2_000_000_000
+    )
+    extra_tbl = build_engram_host_table(
+        name="extra_tbl", layers=(2,), table_bytes_total=4_000_000_000
+    )
+    profile = build_host_table_profile(
+        name,
+        num_layers=8,
+        ced_boundary=4,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1024.0,
+            select_tokens=512,
+        ),
+        host_tables=(ple_tbl, extra_tbl),
+    )
+    decode_layout = advisor.ParallelLayout(
+        tp=1,
+        ep=8,
+        dp=8,
+        execution="full",
+        host_table_hbm_overrides=(),
+    )
+    prefill_layout = advisor.ParallelLayout(
+        tp=1,
+        ep=8,
+        dp=8,
+        execution="ced",
+        host_table_hbm_overrides=(("ple_tbl", False),),
+    )
+    preset = models.DeploymentPreset(decode=decode_layout, prefill=prefill_layout)
+    monkeypatch.setitem(models.DEPLOYMENT_PRESETS, profile.name, preset)
+    return profile, preset
+
+
+def _assert_seed_empty_overrides_and_serve_tombstones(
+    profile: models.ModelProfile,
+    chip_spec: advisor.ChipSpec,
+) -> None:
+    """Verify None empty layout seed, authoritative execution None, and tombstones."""
+    sweep_empty_layout = advisor.advise_regimes(
+        profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(tp=1, ep=8, dp=8),
+    )
+    seed = workbench.build_workbench_seed(profile, chip_spec, sweep_empty_layout)
+    layout_axes = _expect_dict(seed["layout_axes"])
+    assert layout_axes["host_table_hbm_overrides"] is None
+
+    base_wl = make_workload(
+        execution="ced",
+        host_table_hbm_overrides=(("ple_tbl", True), ("extra_tbl", False)),
+    )
+    prefill_base = {
+        "phase": "prefill",
+        "batch": 8,
+        "isl": 4096,
+        "tp": 1,
+        "ep": 8,
+        "dp": 8,
+    }
+    decode_base = {
+        "phase": "decode",
+        "batch": 8,
+        "isl": 512,
+        "tp": 1,
+        "ep": 8,
+        "dp": 8,
+    }
+    with running_workbench_server(profile, base_workload=base_wl) as (host, port):
+        decode_reset = post_json_ok(
+            host, port, "/api/advise", {**decode_base, "execution": None}
+        )
+        assert _expect_dict(decode_reset["report"])["execution"] == "full"
+
+        prefill_all_tombstone = post_json_ok(
+            host,
+            port,
+            "/api/advise",
+            {
+                **prefill_base,
+                "host_table_hbm_overrides": {"ple_tbl": None, "extra_tbl": None},
+            },
+        )
+        assert _expect_dict(prefill_all_tombstone["report"])[
+            "host_table_hbm_overrides"
+        ] == [["ple_tbl", False]]
+
+        prefill_partial_tombstone = post_json_ok(
+            host,
+            port,
+            "/api/advise",
+            {**prefill_base, "host_table_hbm_overrides": {"ple_tbl": None}},
+        )
+        assert _expect_dict(prefill_partial_tombstone["report"])[
+            "host_table_hbm_overrides"
+        ] == [["extra_tbl", False], ["ple_tbl", False]]
+
+        prefill_explicit_clear = post_json_ok(
+            host,
+            port,
+            "/api/advise",
+            {**prefill_base, "host_table_hbm_overrides": {}},
+        )
+        assert (
+            _expect_dict(prefill_explicit_clear["report"])["host_table_hbm_overrides"]
+            == []
+        )
+
+
+def _assert_js_layout_overlay_and_tombstones_gjs(
+    gjs_bin: str,
+    tmp_path: Path,
+    profile: models.ModelProfile,
+    chip_spec: advisor.ChipSpec,
+) -> None:
+    """Verify JS layout overlay, empty-dict normalization, and CLI tombstone resets."""
+    js_source = assets.load_workbench_js()
+    preset_sweep = advisor.advise_regimes(profile, chip_spec)
+    preset_html = workbench.render_workbench_html(
+        profile, chip_spec, preset_sweep, mode="live"
+    )
+    preset_match = ADVISOR_DATA_RE.search(preset_html)
+    assert preset_match is not None
+    preset_seed = json.loads(preset_match.group(1).replace("<\\/", "</"))
+    regimes_list = _expect_list(preset_seed["regimes"])
+    prefill_idx = next(
+        i
+        for i, item in enumerate(regimes_list)
+        if _expect_dict(item).get("phase") == "prefill"
+    )
+    empty_seed = json.loads(json.dumps(preset_seed))
+    _expect_dict(empty_seed["layout_axes"])["host_table_hbm_overrides"] = {}
+    empty_seed["regimes"] = []
+
+    driver_layout = tmp_path / "gjs_layout_overlay.js"
+    driver_layout.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(preset_seed, preset_html),
+                "const byId = (id) => document.getElementById(id);",
+                "const tPle = mkNode('ctl-host-table-ple_tbl');",
+                "tPle.dataset = { hostTable: 'ple_tbl' };",
+                "const tExtra = mkNode('ctl-host-table-extra_tbl');",
+                "tExtra.dataset = { hostTable: 'extra_tbl' };",
+                "const lPle = mkNode('lbl-ht-ple_tbl');",
+                "lPle.dataset = { hostTableLbl: 'ple_tbl' };",
+                "const lExtra = mkNode('lbl-ht-extra_tbl');",
+                "lExtra.dataset = { hostTableLbl: 'extra_tbl' };",
+                "document.querySelectorAll = (sel) => {",
+                "  if (sel === '[data-host-table]') return [tPle, tExtra];",
+                "  if (sel === '[data-host-table-lbl]') return [lPle, lExtra];",
+                "  return [];",
+                "};",
+                js_source,
+                f"window.wbPinRegime({prefill_idx}, 'A');",
+                "print(JSON.stringify({",
+                "  execVal: byId('ctl-execution').value,",
+                "  execLbl: byId('lbl-execution').textContent,",
+                "  pleVal: tPle.value,",
+                "  pleLbl: lPle.textContent,",
+                "  extraVal: tExtra.value,",
+                "  extraLbl: lExtra.textContent,",
+                "}));",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    layout_out = json.loads(_run_gjs(gjs_bin, driver_layout))
+    assert layout_out["execVal"] == "ced"
+    assert layout_out["execLbl"] == "ced"
+    assert layout_out["pleVal"] == "false"
+    assert layout_out["pleLbl"] == "cpu"
+    assert layout_out["extraVal"] == ""
+    assert layout_out["extraLbl"] == "default"
+
+    driver_empty = tmp_path / "gjs_empty_layout.js"
+    driver_empty.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(empty_seed, preset_html),
+                "const posted = [];",
+                "var fetch = async (_route, opts) => {",
+                "  if (opts && opts.body) posted.push(JSON.parse(opts.body));",
+                "  return { ok: true, json: async () => DATA.default_eval };",
+                "};",
+                "const tPle = mkNode('ctl-host-table-ple_tbl');",
+                "tPle.dataset = { hostTable: 'ple_tbl' };",
+                "const lPle = mkNode('lbl-ht-ple_tbl');",
+                "lPle.dataset = { hostTableLbl: 'ple_tbl' };",
+                "document.querySelectorAll = (sel) => {",
+                "  if (sel === '[data-host-table]') return [tPle];",
+                "  if (sel === '[data-host-table-lbl]') return [lPle];",
+                "  return [];",
+                "};",
+                js_source,
+                "window.wbOnControl();",
+                "print(JSON.stringify({",
+                "  pleLbl: lPle.textContent,",
+                "  payload: posted[posted.length - 1],",
+                "}));",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    empty_out = json.loads(_run_gjs(gjs_bin, driver_empty))
+    assert empty_out["pleLbl"] == "default"
+    assert _expect_dict(empty_out["payload"])["host_table_hbm_overrides"] is None
+
+    cli_sweep = advisor.advise_regimes(
+        profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(
+            base_workload=make_workload(
+                execution="ced",
+                host_table_hbm_overrides=(("ple_tbl", True),),
+            ),
+        ),
+    )
+    cli_html = workbench.render_workbench_html(
+        profile, chip_spec, cli_sweep, mode="live"
+    )
+    cli_match = ADVISOR_DATA_RE.search(cli_html)
+    assert cli_match is not None
+    cli_seed = json.loads(cli_match.group(1).replace("<\\/", "</"))
+    cli_prefill_idx = next(
+        i
+        for i, item in enumerate(_expect_list(cli_seed["regimes"]))
+        if _expect_dict(item).get("phase") == "prefill"
+    )
+    driver_tomb = tmp_path / "gjs_cli_tombstone.js"
+    driver_tomb.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(cli_seed, cli_html),
+                "const byId = (id) => document.getElementById(id);",
+                "const posted = [];",
+                "var fetch = async (_route, opts) => {",
+                "  if (opts && opts.body) posted.push(JSON.parse(opts.body));",
+                "  return { ok: true, json: async () => DATA.default_eval };",
+                "};",
+                "const tPle = mkNode('ctl-host-table-ple_tbl');",
+                "tPle.dataset = { hostTable: 'ple_tbl' };",
+                "const lPle = mkNode('lbl-ht-ple_tbl');",
+                "lPle.dataset = { hostTableLbl: 'ple_tbl' };",
+                "document.querySelectorAll = (sel) => {",
+                "  if (sel === '[data-host-table]') return [tPle];",
+                "  if (sel === '[data-host-table-lbl]') return [lPle];",
+                "  return [];",
+                "};",
+                js_source,
+                f"window.wbPinRegime({cli_prefill_idx}, 'A');",
+                "const initVal = tPle.value;",
+                "tPle.value = '';",
+                "byId('ctl-execution').value = '';",
+                "window.wbOnControl();",
+                "print(JSON.stringify({",
+                "  initVal,",
+                "  pleLbl: lPle.textContent,",
+                "  payload: posted[posted.length - 1],",
+                "}));",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    tomb_out = json.loads(_run_gjs(gjs_bin, driver_tomb))
+    assert tomb_out["initVal"] == "true"
+    assert tomb_out["pleLbl"] == "cpu"
+    tomb_payload = _expect_dict(tomb_out["payload"])
+    assert tomb_payload["host_table_hbm_overrides"] == {"ple_tbl": None}
+    assert tomb_payload["execution"] is None
+    _assert_js_phase_switch_layout_inheritance_gjs(
+        gjs_bin, tmp_path, preset_seed, preset_html, js_source
+    )
+    _assert_js_clear_all_survives_phase_switch_gjs(
+        gjs_bin, tmp_path, preset_seed, preset_html, js_source
+    )
+    _assert_js_cli_auto_label_and_empty_regime_gjs(
+        gjs_bin, tmp_path, profile, chip_spec, js_source
+    )
+
+
+def _cli_gjs_driver_lines(
+    seed: dict[str, object],
+    html: str,
+    js_source: str,
+    extra_lines: list[str],
+) -> list[str]:
+    """Assemble a minimal gjs driver with execution and host-table DOM stubs."""
+    return [
+        *_browser_dom_preamble(seed, html),
+        "const byId = (id) => document.getElementById(id);",
+        "const posted = [];",
+        "var fetch = async (_route, opts) => {",
+        "  if (opts && opts.body) posted.push(JSON.parse(opts.body));",
+        "  return { ok: true, json: async () => DATA.default_eval };",
+        "};",
+        "const tPle = mkNode('ctl-host-table-ple_tbl');",
+        "tPle.dataset = { hostTable: 'ple_tbl' };",
+        "const tExtra = mkNode('ctl-host-table-extra_tbl');",
+        "tExtra.dataset = { hostTable: 'extra_tbl' };",
+        "const lPle = mkNode('lbl-ht-ple_tbl');",
+        "lPle.dataset = { hostTableLbl: 'ple_tbl' };",
+        "document.querySelectorAll = (sel) => {",
+        "  if (sel === '[data-host-table]') return [tPle, tExtra];",
+        "  if (sel === '[data-host-table-lbl]') return [lPle];",
+        "  return [];",
+        "};",
+        js_source,
+        "const snap = () => ({",
+        "  payload: posted[posted.length - 1],",
+        "  execVal: byId('ctl-execution').value,",
+        "  pleVal: tPle.value,",
+        "  execLbl: byId('lbl-execution').textContent,",
+        "  pleLbl: lPle.textContent,",
+        "});",
+        *extra_lines,
+    ]
+
+
+def _assert_js_clear_all_survives_phase_switch_gjs(
+    gjs_bin: str,
+    tmp_path: Path,
+    preset_seed: dict[str, object],
+    preset_html: str,
+    js_source: str,
+) -> None:
+    """Verify explicit {} clear-all is preserved across phase transitions."""
+    clear_seed = json.loads(json.dumps(preset_seed))
+    regimes_list = _expect_list(clear_seed["regimes"])
+    decode_idx = next(
+        i
+        for i, item in enumerate(regimes_list)
+        if _expect_dict(item).get("phase") == "decode"
+    )
+    _expect_dict(_expect_dict(regimes_list[decode_idx])["workload"])[
+        "host_table_hbm_overrides"
+    ] = {}
+    driver = tmp_path / "gjs_clear_all_phase_switch.js"
+    driver.write_text(
+        "\n".join(
+            _cli_gjs_driver_lines(
+                clear_seed,
+                preset_html,
+                js_source,
+                [
+                    f"window.wbPinRegime({decode_idx}, 'A');",
+                    "window.wbOnControl();",
+                    "const beforeSwitch = snap();",
+                    "byId('ctl-phase').value = 'prefill';",
+                    "window.wbOnPhaseChange();",
+                    "const afterSwitch = snap();",
+                    "print(JSON.stringify({ beforeSwitch, afterSwitch }));",
+                ],
+            )
+        ),
+        encoding="utf-8",
+    )
+    out = _expect_dict(json.loads(_run_gjs(gjs_bin, driver)))
+    before = _expect_dict(out["beforeSwitch"])
+    after = _expect_dict(out["afterSwitch"])
+    assert _expect_dict(before["payload"])["host_table_hbm_overrides"] == {}
+    assert _expect_dict(after["payload"])["host_table_hbm_overrides"] == {}
+    assert after["pleVal"] == ""
+    assert after["pleLbl"] == "cleared"
+
+
+def _assert_js_cli_auto_label_and_empty_regime_gjs(
+    gjs_bin: str,
+    tmp_path: Path,
+    profile: models.ModelProfile,
+    chip_spec: advisor.ChipSpec,
+    js_source: str,
+) -> None:
+    """Verify CLI auto-reset label matches server and empty regimes keep CLI flags."""
+    cli_base_wl = make_workload(
+        execution="ced", host_table_hbm_overrides=(("ple_tbl", True),)
+    )
+    cli_sweep = advisor.advise_regimes(
+        profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(base_workload=cli_base_wl),
+    )
+    cli_html = workbench.render_workbench_html(
+        profile, chip_spec, cli_sweep, mode="live"
+    )
+    cli_match = ADVISOR_DATA_RE.search(cli_html)
+    assert cli_match is not None
+    cli_seed = _expect_dict(json.loads(cli_match.group(1).replace("<\\/", "</")))
+    phase_layouts = _expect_dict(cli_seed["phase_layouts"])
+    assert _expect_dict(phase_layouts["decode"])["execution"] == "full"
+    assert _expect_dict(phase_layouts["prefill"])["execution"] == "ced"
+    cli_decode_idx = next(
+        i
+        for i, item in enumerate(_expect_list(cli_seed["regimes"]))
+        if _expect_dict(item).get("phase") == "decode"
+    )
+    driver_auto = tmp_path / "gjs_cli_auto_label.js"
+    driver_auto.write_text(
+        "\n".join(
+            _cli_gjs_driver_lines(
+                cli_seed,
+                cli_html,
+                js_source,
+                [
+                    f"window.wbPinRegime({cli_decode_idx}, 'A');",
+                    "byId('ctl-execution').value = '';",
+                    "window.wbOnControl();",
+                    "print(JSON.stringify(snap()));",
+                ],
+            )
+        ),
+        encoding="utf-8",
+    )
+    auto_out = _expect_dict(json.loads(_run_gjs(gjs_bin, driver_auto)))
+    auto_payload = _expect_dict(auto_out["payload"])
+    assert auto_payload["execution"] is None
+    assert auto_out["execVal"] == ""
+    assert auto_out["execLbl"] == "full"
+    server_layout = _default_layout_for_phase(
+        cli_sweep, auto_payload, profile=profile, base_workload=cli_base_wl
+    )
+    server_wl = _workload_with_server_defaults(auto_payload, cli_base_wl, server_layout)
+    assert server_wl.effective_execution == "full"
+    adv_status, adv_resp = _dispatch_post_route(
+        _WorkbenchServerState(profile, chip_spec, base_workload=cli_base_wl),
+        "/api/advise",
+        auto_payload,
+    )
+    assert adv_status == HTTP_STATUS_OK
+    assert _expect_dict(adv_resp["report"])["execution"] == "full"
+
+    empty_cli_sweep = dataclasses.replace(cli_sweep, regimes=())
+    empty_cli_html = workbench.render_workbench_html(
+        profile, chip_spec, empty_cli_sweep, mode="live"
+    )
+    empty_match = ADVISOR_DATA_RE.search(empty_cli_html)
+    assert empty_match is not None
+    empty_cli_seed = _expect_dict(
+        json.loads(empty_match.group(1).replace("<\\/", "</"))
+    )
+    driver_empty_cli = tmp_path / "gjs_empty_cli_regimes.js"
+    driver_empty_cli.write_text(
+        "\n".join(
+            _cli_gjs_driver_lines(
+                empty_cli_seed,
+                empty_cli_html,
+                js_source,
+                [
+                    "window.wbOnControl();",
+                    "const step1 = snap();",
+                    "tPle.value = '';",
+                    "window.wbOnControl();",
+                    "const step2 = snap();",
+                    "print(JSON.stringify({ step1, step2 }));",
+                ],
+            )
+        ),
+        encoding="utf-8",
+    )
+    empty_cli_out = _expect_dict(json.loads(_run_gjs(gjs_bin, driver_empty_cli)))
+    step1 = _expect_dict(empty_cli_out["step1"])
+    step1_payload = _expect_dict(step1["payload"])
+    assert step1_payload["execution"] == "ced"
+    assert step1_payload["host_table_hbm_overrides"] == {"ple_tbl": True}
+    assert step1["execVal"] == "ced"
+    step2 = _expect_dict(empty_cli_out["step2"])
+    assert _expect_dict(step2["payload"])["host_table_hbm_overrides"] == {
+        "ple_tbl": None
+    }
+
+
+def _assert_js_phase_switch_layout_inheritance_gjs(
+    gjs_bin: str,
+    tmp_path: Path,
+    preset_seed: dict[str, object],
+    preset_html: str,
+    js_source: str,
+) -> None:
+    """Verify phase switches do not turn inherited layout fields into explicit locks."""
+    regimes_list = _expect_list(preset_seed["regimes"])
+    prefill_idx = next(
+        i
+        for i, item in enumerate(regimes_list)
+        if _expect_dict(item).get("phase") == "prefill"
+    )
+    decode_idx = next(
+        i
+        for i, item in enumerate(regimes_list)
+        if _expect_dict(item).get("phase") == "decode"
+    )
+    driver_phase_switch = tmp_path / "gjs_phase_switch_layout_inheritance.js"
+    driver_phase_switch.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(preset_seed, preset_html),
+                "const byId = (id) => document.getElementById(id);",
+                "const posted = [];",
+                "var fetch = async (_route, opts) => {",
+                "  if (opts && opts.body) posted.push(JSON.parse(opts.body));",
+                "  return { ok: true, json: async () => DATA.default_eval };",
+                "};",
+                "const tPle = mkNode('ctl-host-table-ple_tbl');",
+                "tPle.dataset = { hostTable: 'ple_tbl' };",
+                "const tExtra = mkNode('ctl-host-table-extra_tbl');",
+                "tExtra.dataset = { hostTable: 'extra_tbl' };",
+                "const lPle = mkNode('lbl-ht-ple_tbl');",
+                "lPle.dataset = { hostTableLbl: 'ple_tbl' };",
+                "document.querySelectorAll = (sel) => {",
+                "  if (sel === '[data-host-table]') return [tPle, tExtra];",
+                "  if (sel === '[data-host-table-lbl]') return [lPle];",
+                "  return [];",
+                "};",
+                js_source,
+                "const snap = () => ({",
+                "  payload: posted[posted.length - 1],",
+                "  execVal: byId('ctl-execution').value,",
+                "  pleVal: tPle.value,",
+                "  execLbl: byId('lbl-execution').textContent,",
+                "  pleLbl: lPle.textContent,",
+                "});",
+                f"window.wbPinRegime({prefill_idx}, 'A');",
+                "byId('ctl-phase').value = 'decode';",
+                "window.wbOnControl();",
+                "const step1 = snap();",
+                f"window.wbPinRegime({prefill_idx}, 'A');",
+                "byId('ctl-phase').value = 'decode';",
+                "window.wbOnPhaseChange();",
+                "const step2 = snap();",
+                "byId('ctl-execution').value = 'ced';",
+                "tPle.value = 'false';",
+                "window.wbOnControl();",
+                "const step3 = snap();",
+                f"window.wbPinRegime({decode_idx}, 'A');",
+                "byId('ctl-phase').value = 'prefill';",
+                "window.wbOnPhaseChange();",
+                "const step4 = snap();",
+                "print(JSON.stringify({ step1, step2, step3, step4 }));",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    phase_out = _expect_dict(json.loads(_run_gjs(gjs_bin, driver_phase_switch)))
+
+    step1 = _expect_dict(phase_out["step1"])
+    step1_payload = _expect_dict(step1["payload"])
+    assert step1_payload["phase"] == "decode"
+    assert step1_payload["execution"] is None
+    assert step1_payload["host_table_hbm_overrides"] is None
+    assert step1["execLbl"] == "full"
+    assert step1["pleLbl"] == "default"
+
+    step2 = _expect_dict(phase_out["step2"])
+    step2_payload = _expect_dict(step2["payload"])
+    assert step2_payload["phase"] == "decode"
+    assert step2_payload["execution"] is None
+    assert step2_payload["host_table_hbm_overrides"] is None
+    assert step2["execVal"] == "full"
+    assert step2["pleVal"] == ""
+    assert step2["execLbl"] == "full"
+    assert step2["pleLbl"] == "default"
+
+    step3 = _expect_dict(phase_out["step3"])
+    step3_payload = _expect_dict(step3["payload"])
+    assert step3_payload["phase"] == "decode"
+    assert step3_payload["execution"] == "ced"
+    assert step3_payload["host_table_hbm_overrides"] == {"ple_tbl": False}
+
+    step4 = _expect_dict(phase_out["step4"])
+    step4_payload = _expect_dict(step4["payload"])
+    assert step4_payload["phase"] == "prefill"
+    assert step4_payload["execution"] is None
+    assert step4_payload["host_table_hbm_overrides"] is None
+    assert step4["execVal"] == "ced"
+    assert step4["pleVal"] == "false"
+    assert step4["execLbl"] == "ced"
+    assert step4["pleLbl"] == "cpu"
+
+
+def test_workbench_serve_execution_and_table_tombstones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify seed empty overrides and server tombstones without gjs."""
+    profile, _ = _build_layout_and_tombstone_test_profile(
+        monkeypatch, "wb-precedence-serve-profile"
+    )
+    _assert_seed_empty_overrides_and_serve_tombstones(
+        profile, advisor.resolve_chip_spec("tpu7x")
+    )
+
+
+def test_workbench_execution_and_host_table_override_precedence_and_js_gjs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify 3-layer execution/table override precedence in seed, server, and JS."""
+    profile, _ = _build_layout_and_tombstone_test_profile(
+        monkeypatch, "wb-precedence-gjs-profile"
+    )
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    _assert_seed_empty_overrides_and_serve_tombstones(profile, chip_spec)
+    gjs_bin = shutil.which("gjs")
+    if gjs_bin is None:
+        pytest.skip("gjs not installed")
+    _assert_js_layout_overlay_and_tombstones_gjs(gjs_bin, tmp_path, profile, chip_spec)
+
+
 def test_workbench_arena_infeasible_not_overflow_and_phase_cell_min_reset_gjs(
     tmp_path: Path,
 ) -> None:
@@ -4881,8 +6954,8 @@ def test_serve_precalibrated_pp_guard(tmp_path: Path) -> None:
         }
     ).encode("utf-8")
     encoded_prior = base64.b64encode(prior_doc).decode("ascii")
-    with _running_workbench_server(model_slug="qwen3.5-397b") as (host, port):
-        bad_status, bad_body = _post_json(
+    with running_workbench_server("qwen3.5-397b") as (host, port):
+        bad_status, bad_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -4891,7 +6964,7 @@ def test_serve_precalibrated_pp_guard(tmp_path: Path) -> None:
         assert bad_status == HTTP_STATUS_BAD_REQUEST
         assert "incompatible" in str(bad_body.get("error", ""))
 
-        prior_status, _prior_body = _post_json(
+        prior_status, _prior_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -4899,7 +6972,7 @@ def test_serve_precalibrated_pp_guard(tmp_path: Path) -> None:
         )
         assert prior_status == HTTP_STATUS_BAD_REQUEST
 
-        ok_status, _ok_body = _post_json(
+        ok_status, _ok_body = post_json(
             host,
             port,
             "/api/calibrate",
@@ -5096,3 +7169,301 @@ def test_swap_ab_refreshes_phase_map_when_phase_tab_open_gjs(tmp_path: Path) -> 
     res = _expect_dict(json.loads(_run_gjs(gjs_bin, driver)))
     assert res["afterSwap"] == int(cast("int", res["beforeSwap"])) + 1
     assert _expect_dict(res["lastPhaseReq"])["pp"] == QWEN_PREFILL_PP_8
+
+
+def _serve_commit_calibration_unoverridden_layout_and_tombstones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify calibration keeps un-overridden layouts and tombstones fail closed."""
+    profile, _ = _build_layout_and_tombstone_test_profile(
+        monkeypatch, "cal-layout-tombstone-probe"
+    )
+    base_wl = make_workload(
+        execution="ced",
+        host_table_hbm_overrides=(("ple_tbl", False), ("extra_tbl", True)),
+    )
+    trace_bytes = json.dumps(_build_perfetto_trace(synthetic_default=True)).encode(
+        "utf-8"
+    )
+    encoded_trace = base64.b64encode(trace_bytes).decode("ascii")
+    with running_workbench_server(profile, base_workload=base_wl) as (host, port):
+        cal_body = post_json_ok(
+            host,
+            port,
+            "/api/calibrate",
+            {"filename": "cal.json", "content_base64": encoded_trace},
+        )
+        cal_regimes = _expect_list(cal_body["regimes"])
+        decode_wl = _expect_dict(
+            next(
+                _expect_dict(entry)["workload"]
+                for entry in cal_regimes
+                if _expect_dict(entry).get("phase") == "decode"
+            )
+        )
+        prefill_wl = _expect_dict(
+            next(
+                _expect_dict(entry)["workload"]
+                for entry in cal_regimes
+                if _expect_dict(entry).get("phase") == "prefill"
+            )
+        )
+        assert decode_wl["layout_execution"] == "full"
+        assert decode_wl["layout_host_table_hbm_overrides"] == []
+        assert prefill_wl["layout_execution"] == "ced"
+        assert prefill_wl["layout_host_table_hbm_overrides"] == [["ple_tbl", False]]
+
+        bad_adv_status, bad_adv_body = post_json(
+            host,
+            port,
+            "/api/advise",
+            {"host_table_hbm_overrides": {"nonexistent_tbl": None}},
+        )
+        assert bad_adv_status == HTTP_STATUS_BAD_REQUEST
+        assert "nonexistent_tbl" in str(bad_adv_body.get("error", ""))
+
+        bad_pm_status, bad_pm_body = post_json(
+            host,
+            port,
+            "/api/phase_map",
+            {"host_table_hbm_overrides": {"nonexistent_tbl": None}},
+        )
+        assert bad_pm_status == HTTP_STATUS_BAD_REQUEST
+        assert "nonexistent_tbl" in str(bad_pm_body.get("error", ""))
+
+
+def test_workload_spec_from_serialized_preserves_pins_and_empty_clear() -> None:
+    """Verify equal-to-layout pins and explicit empty clears survive relayout."""
+    full_hbm_layout = advisor.ParallelLayout(
+        tp=1,
+        ep=8,
+        dp=8,
+        execution="full",
+        host_table_hbm_overrides=(("ple_tbl", True),),
+    )
+    pinned_equal = specs.workload_spec_from_serialized(
+        {
+            "phase": "decode",
+            "execution": "ced",
+            "layout_execution": "ced",
+            "host_table_hbm_overrides": [["ple_tbl", False]],
+            "layout_host_table_hbm_overrides": [["ple_tbl", False]],
+        }
+    )
+    assert pinned_equal.execution == "ced"
+    assert pinned_equal.host_table_hbm_overrides == (("ple_tbl", False),)
+    relaid_pinned = pinned_equal.with_layout(full_hbm_layout)
+    assert relaid_pinned.effective_execution == "ced"
+    assert relaid_pinned.effective_host_table_hbm_overrides == (("ple_tbl", False),)
+
+    empty_cleared = specs.workload_spec_from_serialized(
+        {
+            "phase": "decode",
+            "execution": "full",
+            "layout_execution": "ced",
+            "host_table_hbm_overrides": [],
+            "layout_host_table_hbm_overrides": [],
+        }
+    )
+    assert empty_cleared.host_table_hbm_overrides == ()
+    relaid_cleared = empty_cleared.with_layout(full_hbm_layout)
+    assert relaid_cleared.effective_host_table_hbm_overrides == ()
+
+    inherited = specs.workload_spec_from_serialized(
+        {
+            "phase": "decode",
+            "execution": None,
+            "layout_execution": "ced",
+            "host_table_hbm_overrides": None,
+            "layout_host_table_hbm_overrides": [["ple_tbl", False]],
+        }
+    )
+    assert inherited.execution is None
+    assert inherited.host_table_hbm_overrides is None
+    assert inherited.with_layout(full_hbm_layout).effective_execution == "full"
+    assert inherited.with_layout(
+        full_hbm_layout
+    ).effective_host_table_hbm_overrides == (("ple_tbl", True),)
+
+
+globals()[
+    "test_serve_commit_calibration_"
+    "serializes_unoverridden_layouts_and_rejects_unknown_tombstones"
+] = _serve_commit_calibration_unoverridden_layout_and_tombstones
+
+
+def test_resolve_unoverridden_phase_layout_unit_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `resolve_unoverridden_phase_layout` across preset and CLI overrides."""
+    profile, _ = _build_layout_and_tombstone_test_profile(
+        monkeypatch, "phase-layout-unit-preset"
+    )
+    sat_layout = advisor.ParallelLayout(
+        tp=2,
+        ep=8,
+        dp=4,
+        execution="ced",
+        host_table_hbm_overrides=(("extra_tbl", False),),
+    )
+    monkeypatch.setitem(
+        models.DEPLOYMENT_PRESETS,
+        profile.name,
+        dataclasses.replace(
+            models.DEPLOYMENT_PRESETS[profile.name], saturation=sat_layout
+        ),
+    )
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    base_wl = make_workload(
+        execution="ced", host_table_hbm_overrides=(("extra_tbl", True),)
+    )
+    sweep = advisor.advise_regimes(
+        profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(base_workload=base_wl),
+    )
+    assert (
+        workbench.resolve_unoverridden_phase_layout(sweep, "decode")
+        == sweep.parallelism
+    )
+    dec_layout = workbench.resolve_unoverridden_phase_layout(
+        sweep, "decode", profile=profile
+    )
+    assert dec_layout.execution == "full"
+    assert dec_layout.host_table_hbm_overrides == ()
+    pre_layout = workbench.resolve_unoverridden_phase_layout(
+        sweep, "prefill", profile=profile
+    )
+    assert pre_layout.execution == "ced"
+    assert pre_layout.host_table_hbm_overrides == (("ple_tbl", False),)
+    sat_sweep = dataclasses.replace(
+        sweep, parallelism=sweep.saturation_parallelism or sweep.parallelism
+    )
+    sat_resolved = workbench.resolve_unoverridden_phase_layout(
+        sat_sweep, "decode", profile=profile
+    )
+    assert sat_resolved.execution == "ced"
+    assert sat_resolved.host_table_hbm_overrides == (("extra_tbl", False),)
+
+    non_preset = build_host_table_profile(
+        "non-preset-phase-layout",
+        num_layers=8,
+        ced_boundary=4,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1024.0,
+            select_tokens=512,
+        ),
+        host_tables=profile.host_tables,
+    )
+    non_preset_sweep = advisor.advise_regimes(
+        non_preset,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(tp=1, ep=8, dp=8, base_workload=base_wl),
+    )
+    empty_non_preset = dataclasses.replace(non_preset_sweep, regimes=())
+    resolved_empty = workbench.resolve_unoverridden_phase_layout(
+        empty_non_preset, "decode", profile=non_preset, base_workload=base_wl
+    )
+    assert resolved_empty.execution == "full"
+    assert resolved_empty.host_table_hbm_overrides == ()
+
+
+def test_workbench_auto_layout_label_and_js_hbm_oom_and_floor_suffix_gjs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify `<option value="">auto (layout)</option>`, HBM OOM badge, and suffix."""
+    gjs_bin = shutil.which("gjs")
+    if gjs_bin is None:
+        pytest.skip("gjs not installed")
+    assert gjs_bin is not None
+    profile, _ = _build_layout_and_tombstone_test_profile(
+        monkeypatch, "auto-layout-label-check"
+    )
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    prefill_sweep = advisor.advise_regimes(profile, chip_spec)
+    wb_prefill_html = workbench.render_workbench_html(profile, chip_spec, prefill_sweep)
+    assert '<option value="">auto (layout)</option>' in wb_prefill_html
+    assert '<option value="">default (' not in wb_prefill_html
+
+    q35_profile = advisor.resolve_model_profile("qwen3.5-397b")
+    pp8_sweep = advisor.advise_regimes(
+        q35_profile, chip_spec, options=advisor.RegimeSweepOptions(tp=1, ep=1, pp=8)
+    )
+    wb_html = workbench.render_workbench_html(q35_profile, chip_spec, pp8_sweep)
+    seed_match = ADVISOR_DATA_RE.search(wb_html)
+    assert seed_match is not None
+    seed = _expect_dict(json.loads(seed_match.group(1).replace("<\\/", "</")))
+    oom_report = advisor.advise(
+        "kimi-k3",
+        advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8),
+        "tpu7x",
+    )
+    assert oom_report.verdict == "hbm_oom"
+    oom_eval = {
+        "report": oom_report.to_dict(),
+        "workload": seed["regimes"][1]["workload"],
+    }
+    seed_with_oom = json.loads(json.dumps(seed))
+    seed_with_oom["regime_evals"][1] = oom_eval
+
+    driver_js = tmp_path / "gjs_oom_and_floor_suffix.js"
+    driver_js.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(seed_with_oom, wb_html),
+                "const byId = (id) => document.getElementById(id);",
+                assets.load_workbench_js(),
+                "const ppSummary = byId('wb-verdict-summary').innerHTML;",
+                "const ppTimeline = byId('wb-scope-timeline-svg').innerHTML;",
+                "const ppInspector = byId('wb-deriv-drawer').innerHTML;",
+                "const bindClass = byId('wb-kpi-bind').className;",
+                "window.wbPinRegime(1, 'A');",
+                "print(JSON.stringify({",
+                "  ppSummary,",
+                "  ppTimeline,",
+                "  ppInspector,",
+                "  bindClass,",
+                "  oomPillText: byId('wb-verdict-pill').textContent,",
+                "  oomPillBg: byId('wb-verdict-pill').style.background,",
+                "}));",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    out = _expect_dict(json.loads(_run_gjs(gjs_bin, driver_js)))
+    assert " (1-stage)" in str(out["ppSummary"])
+    assert " (1-stage)" in str(out["ppTimeline"])
+    assert " (1-stage)" in str(out["ppInspector"])
+    assert "tabular" in str(out["bindClass"]).split()
+    assert out["oomPillText"] == "HBM OOM"
+    assert out["oomPillBg"] == "#DC2626"
+
+
+def test_workbench_ssr_renders_hbm_oom_pill_and_initial_shell_fields() -> None:
+    """Verify SSR shell renders HBM OOM for hbm_oom verdicts matching JS hydration."""
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    kimi_profile = advisor.resolve_model_profile("kimi-k3")
+    oom_report = advisor.advise(
+        kimi_profile,
+        advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8),
+        chip_spec,
+    )
+    assert oom_report.verdict == "hbm_oom"
+    _, pill_text, _ = _initial_shell_fields(oom_report.to_dict())
+    assert pill_text == "HBM OOM"
+
+    oom_sweep = dataclasses.replace(
+        advisor.advise_regimes(
+            kimi_profile,
+            chip_spec,
+            options=advisor.RegimeSweepOptions(tp=8, ep=8),
+        ),
+        regimes=(),
+    )
+    ssr_html = workbench.render_workbench_html(kimi_profile, chip_spec, oom_sweep)
+    assert '<span class="wb-verdict-pill" id="wb-verdict-pill">HBM OOM</span>' in (
+        ssr_html
+    )

@@ -27,6 +27,8 @@ from .constants import (
     SCOPE_HINTS,
     STEP_FLOOR_E2E_LABELS,
     STEP_FLOOR_UNIT_LABELS,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
+    canonical_kv_dtype,
 )
 from .specs import as_scalar_number
 
@@ -396,6 +398,11 @@ def format_advisor_summary(
             or advisor_report.host_table_hbm_overrides
             else ()
         ),
+        *(
+            (f"KV Cache Page Size: {advisor_report.kv_page_size} tokens",)
+            if advisor_report.kv_page_size is not None
+            else ()
+        ),
         (
             f"Recommended: {advisor_report.recommended_scope} "
             f"[moe={advisor_report.recommended_moe_mode}] "
@@ -730,6 +737,20 @@ def _format_sweep_header_lines(sweep: AdvisorSweepReport) -> list[str]:
         lines.append(
             "WARNING: Config has no quantization_config block; using default dtype."
         )
+    if (
+        sweep.model_profile is not None
+        and canonical_kv_dtype(sweep.model_profile.kv_dtype) == "turboquant_4bit_nc"
+    ):
+        ref_entry = find_reference_regime(sweep.regimes)
+        raw_page = (
+            ref_entry.workload.get("kv_page_size") if ref_entry is not None else None
+        )
+        kv_page_size = (
+            raw_page
+            if type(raw_page) is int and raw_page > 0
+            else TURBOQUANT_DEFAULT_PAGE_SIZE
+        )
+        lines.append(f"KV Cache Page Size: {kv_page_size} tokens")
     lines.extend(
         [
             f"HBM Footprint: {decode_layout.hbm_used_gb:.2f} / "

@@ -50,6 +50,7 @@ from .constants import (
     TFLOPS_DIVISOR,
     UNFUSED_EAGER_GAP_US,
     XLA_COLLECTIVE_HBM_STAGING_PASSES,
+    canonical_kv_dtype,
 )
 from .models import (
     DEPLOYMENT_PRESETS,
@@ -3024,6 +3025,11 @@ def _assemble_advisor_report_with_totals(
         execution=inputs.effective_workload.effective_execution,
         host_table_hbm_overrides=(
             inputs.effective_workload.effective_host_table_hbm_overrides
+        ),
+        kv_page_size=(
+            inputs.effective_workload.kv_page_size
+            if canonical_kv_dtype(inputs.profile.kv_dtype) == "turboquant_4bit_nc"
+            else None
         ),
         host_table_summary=_build_host_table_summary(inputs),
         measurements_source=format_measurements_source(inputs.measurements_data),

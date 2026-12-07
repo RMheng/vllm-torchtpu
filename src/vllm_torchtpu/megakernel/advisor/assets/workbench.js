@@ -16,18 +16,89 @@
   const seedEl = document.getElementById('advisor-data');
   if (!seedEl) return;
   const DATA = JSON.parse(seedEl.textContent || '{}');
-  const DEFAULT_EFF = DATA.default_efficiency || {};
   const WORKLOAD_DEFAULTS = DATA.workload_defaults || {};
+  const DEFAULT_EFF = DATA.default_efficiency || {};
   const PHASE_DEFAULTS = DATA.phase_defaults || {};
   const WORKLOAD_FIELDS = Array.isArray(DATA.workload_fields) ? DATA.workload_fields : [];
   const DEFAULT_VMEM = Number(DATA.vmem_budget_mib);
   const COLORS = { whole_step: '#009E73', layer_group: '#56B4E9', single_layer: '#E69F00', per_op: '#CC79A7' };
   const SCOPE_SHORT_LABELS = { whole_step: 'Whole', layer_group: 'Group', single_layer: 'Layer', per_op: 'Per-Op' };
+  const DEFAULT_KV_PAGE_SIZE = Number(DATA.default_kv_page_size || (DATA.kv_page_sizes || [])[0] || WORKLOAD_DEFAULTS.kv_page_size);
+  const BINDING_LABELS = { pcie: 'PCIe Host-to-Device (pcie)' };
+  function toOverrideMap(raw) {
+    if (Array.isArray(raw)) return Object.fromEntries(raw);
+    return (raw && typeof raw === 'object') ? { ...raw } : {};
+  }
+  function isExplicitClear(raw) {
+    if (Array.isArray(raw)) return raw.length === 0;
+    return Boolean(raw && typeof raw === 'object' && Object.keys(raw).length === 0);
+  }
+  function nonEmptyOverrideMapOrNull(raw) {
+    const map = toOverrideMap(raw);
+    return Object.keys(map).length > 0 ? map : null;
+  }
+  function phaseLayoutFor(phase) {
+    return (DATA.phase_layouts || {})[phase === 'prefill' ? 'prefill' : 'decode']
+      || (DATA.phase_layouts || {}).decode
+      || null;
+  }
+  function layoutFallbackFor(w) {
+    const pl = phaseLayoutFor(w && w.phase);
+    if (S.pinnedWorkload && (!w || !w.phase || S.pinnedWorkload.phase === w.phase)) {
+      return {
+        execution: S.pinnedWorkload.layout_execution !== undefined
+          ? S.pinnedWorkload.layout_execution
+          : (pl ? pl.execution : null),
+        host_table_hbm_overrides: S.pinnedWorkload.layout_host_table_hbm_overrides !== undefined
+          ? S.pinnedWorkload.layout_host_table_hbm_overrides
+          : (pl ? pl.host_table_hbm_overrides : null),
+      };
+    }
+    return {
+      execution: pl ? pl.execution : null,
+      host_table_hbm_overrides: pl ? pl.host_table_hbm_overrides : null,
+    };
+  }
+  function effectiveOverrideMap(w) {
+    const ovRaw = w && w.host_table_hbm_overrides;
+    if (isExplicitClear(ovRaw)) return {};
+    const layoutRaw = (w && w.layout_host_table_hbm_overrides !== undefined)
+      ? w.layout_host_table_hbm_overrides
+      : layoutFallbackFor(w).host_table_hbm_overrides;
+    const out = {};
+    for (const [k, v] of Object.entries(toOverrideMap(layoutRaw))) {
+      if (v === true || v === false) out[k] = v;
+    }
+    for (const [k, v] of Object.entries(toOverrideMap(ovRaw))) {
+      if (v === true || v === false) out[k] = v;
+    }
+    return out;
+  }
+  const initialBaseTableOverrides = (() => {
+    const out = {};
+    const regimes = DATA.regimes || [];
+    for (const reg of regimes) {
+      const raw = reg && reg.workload && reg.workload.host_table_hbm_overrides;
+      if (!isExplicitClear(raw)) {
+        for (const [k, v] of Object.entries(toOverrideMap(raw))) {
+          if (v === true || v === false) out[k] = v;
+        }
+      }
+    }
+    if (!regimes.length && DATA.layout_axes && !isExplicitClear(DATA.layout_axes.base_host_table_hbm_overrides)) {
+      for (const [k, v] of Object.entries(toOverrideMap(DATA.layout_axes.base_host_table_hbm_overrides))) {
+        if (v === true || v === false) out[k] = v;
+      }
+    }
+    return out;
+  })();
   const S = {
     mode: DATA.mode || 'static', stageTab: 'arena', pinA: 0, pinB: -1, activeEval: DATA.default_eval || (DATA.regime_evals || [])[0] || null,
     compareEval: null, phaseMap: DATA.phase_map || { cells: [], token_grid: [], context_grid: [] },
     bucketSchedule: DATA.bucket_schedule || null, bucketScheduleNote: '', phaseMapMode: 'recommended', phaseMapRequest: null,
     selectedScope: null, dispatchRegime: 'auto', pinnedWorkload: null, activeWorkload: null, compareWorkload: null,
+    hostTableCleared: false, baseHostTableOverrides: initialBaseTableOverrides,
+    layoutExecution: null, layoutHostTableOverrides: {},
     calibratedSource: DATA.measurements_source || null, vmemEdited: false, timer: null,
   };
   const el = (id) => document.getElementById(id);
@@ -79,6 +150,21 @@
     b.textContent = msg || '';
     b.classList.toggle('view-hidden', !msg);
   }
+  function hostTableNodes(selector = '[data-host-table]') {
+    const entries = [];
+    const seen = new Set();
+    for (const node of document.querySelectorAll(selector) || []) {
+      const tn = node && node.dataset && node.dataset.hostTable;
+      if (tn && !seen.has(tn)) { seen.add(tn); entries.push([tn, node]); }
+    }
+    for (const tbl of (DATA.host_tables || [])) {
+      const tn = typeof tbl === 'string' ? tbl : (tbl && tbl.name);
+      if (!tn || seen.has(tn)) continue;
+      const node = el(`ctl-host-table-${tn}`);
+      if (node) { seen.add(tn); entries.push([tn, node]); }
+    }
+    return entries;
+  }
   function readPayload() {
     const base = S.pinnedWorkload || {};
     const phase = (el('ctl-phase') && el('ctl-phase').value) || base.phase || 'decode';
@@ -99,6 +185,42 @@
     const vmemChanged = Math.abs(vmemVal - DEFAULT_VMEM) > 1e-6;
     S.vmemEdited = vmemChanged;
     const defSpec = PHASE_DEFAULTS[phase] && PHASE_DEFAULTS[phase].spec_tokens;
+    const hostTableMap = (() => {
+      const tablePairs = hostTableNodes('[data-host-table]');
+      if (!tablePairs.length) {
+        if (isExplicitClear(base.host_table_hbm_overrides)) return {};
+        return nonEmptyOverrideMapOrNull(base.host_table_hbm_overrides);
+      }
+      const entries = [];
+      for (const [tn, n] of tablePairs) {
+        const val = n.value;
+        if (tn && (val === 'true' || val === 'false')) {
+          const boolVal = val === 'true';
+          if (Object.prototype.hasOwnProperty.call(S.layoutHostTableOverrides || {}, tn)
+              && S.layoutHostTableOverrides[tn] === boolVal) {
+            continue;
+          }
+          entries.push([tn, boolVal]);
+        }
+      }
+      const explicitMap = Object.fromEntries(entries);
+      const merged = { ...explicitMap };
+      let hasTombstone = false;
+      if (!S.hostTableCleared) {
+        for (const tn of Object.keys(S.baseHostTableOverrides || {})) {
+          if (!Object.prototype.hasOwnProperty.call(explicitMap, tn)) {
+            merged[tn] = null;
+            hasTombstone = true;
+          }
+        }
+      }
+      if (entries.length > 0 || hasTombstone) return merged;
+      return S.hostTableCleared ? {} : null;
+    })();
+    const rawExecution = (el('ctl-execution') && el('ctl-execution').value) || null;
+    const executionVal = (S.layoutExecution != null && rawExecution === S.layoutExecution)
+      ? null
+      : rawExecution;
     const rawPayload = {
       phase, batch: num('ctl-batch', 1), isl,
       osl: (samePinnedPhase && base.osl != null) ? base.osl : (phase === 'prefill' ? 0 : 1024),
@@ -131,6 +253,9 @@
       per_op_step_us: base.per_op_step_us != null ? base.per_op_step_us : null,
       step_coverage: base.step_coverage != null ? base.step_coverage : null,
       latent_proj_tp: base.latent_proj_tp || 0,
+      execution: executionVal,
+      host_table_hbm_overrides: hostTableMap,
+      kv_page_size: num('ctl-kv-page-size', DEFAULT_KV_PAGE_SIZE),
     };
     if (!WORKLOAD_FIELDS.length) return rawPayload;
     const filtered = {};
@@ -149,6 +274,22 @@
     setTxt('lbl-phase', String(w.phase || 'decode'));
     setTxt('lbl-dma', `${w.dma_buffers} buffers`);
     setTxt('lbl-alias', w.vmem_alias ? 'on' : 'off');
+    const effExecution = w.execution != null
+      ? w.execution
+      : (w.layout_execution !== undefined
+        ? w.layout_execution
+        : layoutFallbackFor(w).execution);
+    setTxt('lbl-execution', effExecution != null ? String(effExecution) : 'auto');
+    setTxt('lbl-kv-page-size', `${w.kv_page_size != null ? w.kv_page_size : DEFAULT_KV_PAGE_SIZE} tok`);
+    const ovRaw = w.host_table_hbm_overrides;
+    const clearedHere = ovRaw !== undefined ? isExplicitClear(ovRaw) : S.hostTableCleared;
+    const ovMap = clearedHere ? {} : effectiveOverrideMap(w);
+    for (const lblNode of document.querySelectorAll('[data-host-table-lbl]') || []) {
+      const tn = lblNode && lblNode.dataset && lblNode.dataset.hostTableLbl;
+      if (!tn) continue;
+      if (Object.prototype.hasOwnProperty.call(ovMap, tn)) lblNode.textContent = ovMap[tn] ? 'hbm' : 'cpu';
+      else lblNode.textContent = clearedHere ? 'cleared' : 'default';
+    }
     for (const ax of ['tp', 'ep', 'dp', 'pp', 'dcp', 'pcp']) {
       setTxt(`lbl-${ax}`, String(w[ax] || 1));
     }
@@ -158,7 +299,56 @@
   }
   function syncFromRegime(idx, overrideWorkload) {
     const reg = (DATA.regimes || [])[idx];
-    const w = overrideWorkload || (reg && reg.workload);
+    const layoutAxes = DATA.layout_axes || {};
+    const evalRep = S.activeEval && S.activeEval.report;
+    const defPhase = (evalRep && evalRep.phase) || WORKLOAD_DEFAULTS.phase || 'decode';
+    const defPhaseCfg = PHASE_DEFAULTS[defPhase] || PHASE_DEFAULTS.decode || {};
+    const defIsl = defPhaseCfg.isl || WORKLOAD_DEFAULTS.isl;
+    const defPhaseLayout = phaseLayoutFor(defPhase);
+    const emptyExec = layoutAxes.base_execution !== undefined
+      ? layoutAxes.base_execution
+      : null;
+    const emptyLayoutExec = layoutAxes.layout_execution !== undefined
+      ? layoutAxes.layout_execution
+      : (layoutAxes.execution != null
+        ? layoutAxes.execution
+        : (defPhaseLayout && defPhaseLayout.execution != null ? defPhaseLayout.execution : null));
+    const emptyTables = layoutAxes.base_host_table_hbm_overrides !== undefined
+      ? (isExplicitClear(layoutAxes.base_host_table_hbm_overrides)
+        ? {}
+        : nonEmptyOverrideMapOrNull(layoutAxes.base_host_table_hbm_overrides))
+      : null;
+    const emptyLayoutTables = layoutAxes.layout_host_table_hbm_overrides !== undefined
+      ? nonEmptyOverrideMapOrNull(layoutAxes.layout_host_table_hbm_overrides)
+      : nonEmptyOverrideMapOrNull(
+        layoutAxes.host_table_hbm_overrides != null
+          ? layoutAxes.host_table_hbm_overrides
+          : (defPhaseLayout && defPhaseLayout.host_table_hbm_overrides)
+      );
+    const emptyFallback = (!overrideWorkload && !reg) ? {
+      phase: defPhase,
+      batch: defPhaseCfg.batch || WORKLOAD_DEFAULTS.batch,
+      context: (evalRep && evalRep.effective_context) || defIsl,
+      isl: defIsl,
+      chunk_size: WORKLOAD_DEFAULTS.chunk_size || 0,
+      spec_tokens: defPhaseCfg.spec_tokens != null ? defPhaseCfg.spec_tokens : (WORKLOAD_DEFAULTS.spec_tokens || 0),
+      vmem_budget_mib: (evalRep && evalRep.vmem_budget_mib) != null ? evalRep.vmem_budget_mib : DEFAULT_VMEM,
+      dma_buffers: (evalRep && evalRep.dma_buffers) || WORKLOAD_DEFAULTS.dma_buffers,
+      vmem_alias: true,
+      tp: layoutAxes.tp || 1,
+      ep: layoutAxes.ep || 1,
+      dp: layoutAxes.dp || 1,
+      pp: layoutAxes.pp || 1,
+      dcp: layoutAxes.dcp || 1,
+      pcp: layoutAxes.pcp || 1,
+      execution: emptyExec,
+      layout_execution: emptyLayoutExec,
+      host_table_hbm_overrides: emptyTables,
+      layout_host_table_hbm_overrides: emptyLayoutTables,
+      kv_page_size: DEFAULT_KV_PAGE_SIZE,
+      efficiency: DEFAULT_EFF,
+    } : null;
+    const w = overrideWorkload || (reg && reg.workload) || emptyFallback;
     if (!w) {
       if (S.activeEval && S.activeEval.report) syncArenaScope(S.activeEval.report);
       return;
@@ -166,17 +356,44 @@
     S.pinnedWorkload = w;
     S.vmemEdited = w.vmem_budget_mib != null;
     syncDispatchButtons(w.dispatch_regime || 'auto');
-    const sv = setControlVal;
+    const sv = (id, v) => { setControlVal(id, v); };
     const wPhase = w.phase || 'decode';
     const seqMin = (PHASE_DEFAULTS[wPhase] && PHASE_DEFAULTS[wPhase].min_seq_tokens) || 1;
     const seqNode = el('ctl-seq-tokens');
     if (seqNode) seqNode.min = String(seqMin);
+    const wPhaseLayout = phaseLayoutFor(wPhase);
+    const wLayoutExec = w.layout_execution !== undefined
+      ? w.layout_execution
+      : (wPhaseLayout && wPhaseLayout.execution != null ? wPhaseLayout.execution : null);
+    const wLayoutTables = w.layout_host_table_hbm_overrides !== undefined
+      ? w.layout_host_table_hbm_overrides
+      : (wPhaseLayout ? wPhaseLayout.host_table_hbm_overrides : null);
     sv('ctl-phase', wPhase); sv('ctl-batch', w.batch);
     sv('ctl-context', (overrideWorkload ? w.context : (reg && reg.effective_context)) || w.context || w.isl || 4096);
     sv('ctl-seq-tokens', (w.phase === 'prefill' || w.phase === 'mixed') ? (w.chunk_size || w.isl || 512) : (1 + (w.spec_tokens || 0)));
     sv('ctl-vmem', w.vmem_budget_mib != null ? w.vmem_budget_mib : DEFAULT_VMEM);
     sv('ctl-dma', w.dma_buffers || 2);
     sv('ctl-alias', w.vmem_alias === false ? '0' : '1');
+    S.layoutExecution = (w.execution == null && wLayoutExec != null) ? wLayoutExec : null;
+    const effExec = w.execution != null ? w.execution : wLayoutExec;
+    sv('ctl-execution', effExec != null ? effExec : '');
+    sv('ctl-kv-page-size', w.kv_page_size != null ? w.kv_page_size : DEFAULT_KV_PAGE_SIZE);
+    const ovRaw = w.host_table_hbm_overrides;
+    S.hostTableCleared = isExplicitClear(ovRaw);
+    const explicitOv = isExplicitClear(ovRaw) ? {} : toOverrideMap(ovRaw);
+    const inheritedOv = {};
+    if (!isExplicitClear(ovRaw)) {
+      for (const [k, v] of Object.entries(toOverrideMap(wLayoutTables))) {
+        if ((v === true || v === false) && !Object.prototype.hasOwnProperty.call(explicitOv, k)) {
+          inheritedOv[k] = v;
+        }
+      }
+    }
+    S.layoutHostTableOverrides = inheritedOv;
+    const ovMap = effectiveOverrideMap(w);
+    for (const [tn, node] of hostTableNodes('[data-host-table]')) {
+      setControlNodeVal(node, Object.prototype.hasOwnProperty.call(ovMap, tn) ? (ovMap[tn] ? 'true' : 'false') : '');
+    }
     const eff = w.efficiency || DEFAULT_EFF;
     sv('ctl-eta-dense', w.eta_dense != null ? w.eta_dense : (eff.eta_dense != null ? eff.eta_dense : DEFAULT_EFF.eta_dense));
     sv('ctl-eta-moe', w.eta_moe_grouped != null ? w.eta_moe_grouped : (eff.eta_moe_grouped != null ? eff.eta_moe_grouped : DEFAULT_EFF.eta_moe_grouped));
@@ -187,13 +404,23 @@
     syncArenaScope((evalPayload && evalPayload.report) || reg);
     syncLabels(readPayload());
   }
+  function floorSuffixFor(rep, rec) {
+    const refScope = rec || scopeOf(rep, rep && rep.recommended_scope);
+    const sf = ((rep && rep.metrics) || {}).step_floor_us;
+    const hasMultiUnitFloor = Boolean(refScope && sf && Number(sf.value) > Number(refScope.step_bound_us) + 0.01);
+    if (!hasMultiUnitFloor) return '';
+    if (rep.step_floor_kind === 'pipeline') return ' (1-stage)';
+    if (rep.step_floor_kind === 'microbatch') return ' (1-microbatch)';
+    return '';
+  }
   function renderTopBar(ev) {
     const rep = ev.report, pill = el('wb-verdict-pill'), sumEl = el('wb-verdict-summary');
     if (!rep || !pill || !sumEl) return;
     const rec = scopeOf(rep, rep.recommended_scope), po = scopeOf(rep, 'per_op');
     const invalid = String(rep.verdict || '').startsWith('invalid_config(');
-    pill.textContent = invalid ? 'INVALID CONFIG' : rep.recommended_scope.toUpperCase();
-    pill.style.background = invalid ? '#DC2626' : (COLORS[rep.recommended_scope] || '#475569');
+    const hbmOom = rep.verdict === 'hbm_oom';
+    pill.textContent = invalid ? 'INVALID CONFIG' : (hbmOom ? 'HBM OOM' : rep.recommended_scope.toUpperCase());
+    pill.style.background = (invalid || hbmOom) ? '#DC2626' : (COLORS[rep.recommended_scope] || '#475569');
     const save = po && rec ? (po.step_achievable_us - rec.step_achievable_us) : 0.0;
     const fallbackPct = po && po.step_achievable_us > 1e-6 ? (save / po.step_achievable_us) * 100.0 : 0.0;
     const achMetric = (rep.metrics || {}).achievable_gain_pct;
@@ -208,19 +435,22 @@
     const coreBlkHtml = coreBlockers.length
       ? ` &middot; Blocked: <code>${esc(coreBlockers.join(', '))}</code>`
       : '';
-    sumEl.innerHTML = `${calE2eHtml}Device gain: <strong>${save.toFixed(1)} us (${pct.toFixed(1)}% achievable)</strong> &middot; Fastest: <strong>${esc(rep.recommended_scope)}</strong> &middot; Core: <code>${esc(coreSupport)}</code> (ready: <code>${esc(coreReadyScope)}</code>)${coreBlkHtml} &middot; Verdict: <code>${esc(rep.verdict)}</code>`;
+    const floorSuffix = floorSuffixFor(rep, rec);
+    sumEl.innerHTML = `${calE2eHtml}Device gain: <strong>${save.toFixed(1)} us (${pct.toFixed(1)}% achievable)</strong> &middot; Fastest: <strong>${esc(rep.recommended_scope)}</strong>${floorSuffix} &middot; Core: <code>${esc(coreSupport)}</code> (ready: <code>${esc(coreReadyScope)}</code>)${coreBlkHtml} &middot; Verdict: <code>${esc(rep.verdict)}</code>`;
     setTxt('wb-kpi-scope', rep.recommended_scope);
     setTxt('wb-kpi-core', coreSupport);
-    const sf = (rep.metrics || {}).step_floor_us;
-    const hasMultiUnitFloor = Boolean(rec && sf && Number(sf.value) > Number(rec.step_bound_us) + 0.01);
-    const floorSuffix = !hasMultiUnitFloor
-      ? ''
-      : (rep.step_floor_kind === 'pipeline' ? ' (1-stage)' : (rep.step_floor_kind === 'microbatch' ? ' (1-microbatch)' : ''));
     setTxt('wb-kpi-floor', rec ? `${Number(rec.step_bound_us).toFixed(1)} us${floorSuffix}` : '-');
     setTxt('wb-kpi-tmax', rec ? `${rec.max_vmem_tokens} tok` : '-');
     const tps = (rep.metrics || {}).throughput_tok_s_per_chip;
     setTxt('wb-kpi-tps', tps ? `${Number(tps.value).toFixed(1)}` : '-');
-    setTxt('wb-kpi-bind', rep.binding_unit || (rec && rec.binding_unit) || '-');
+    const bindUnit = rep.binding_unit || (rec && rec.binding_unit) || '-';
+    setTxt('wb-kpi-bind', bindUnit);
+    const bindEl = el('wb-kpi-bind');
+    if (bindEl) {
+      if (bindEl.dataset) bindEl.dataset.bindingUnit = bindUnit;
+      bindEl.className = bindUnit === 'pcie' ? 'tabular badge badge-bind-pcie' : 'tabular';
+      bindEl.title = BINDING_LABELS[bindUnit] || bindUnit;
+    }
     const bannerParts = [
       invalid ? `FEASIBILITY RED FLAG: ${rep.verdict}` : '',
       !rep.hbm_fits ? 'FEASIBILITY RED FLAG: PHYSICAL HBM OOM' : '',
@@ -253,6 +483,7 @@
   function renderTimeline(ev) {
     const rep = ev.report, target = el('wb-scope-timeline-svg');
     if (!rep || !target) return;
+    const floorSuffix = floorSuffixFor(rep);
     const scopes = rep.scopes || [];
     const maxUs = Math.max(1.0, ...scopes.map((s) => (s.feasible ? Math.max(s.step_upper_us, s.step_achievable_us) : 0))) * 1.08;
     const px = (u) => (Number(u || 0) / maxUs) * 480;
@@ -268,8 +499,8 @@
         + rect(112, y + 4, Math.max(2, px(s.compute_us)), 10, '#3B82F6') + rect(112, y + 16, Math.max(2, px(s.hbm_us)), 10, '#009E73')
         + `<line x1="${loX.toFixed(1)}" y1="${y + 14}" x2="${hiX.toFixed(1)}" y2="${y + 14}" stroke="var(--text)" stroke-width="2"/>`
         + `<circle cx="${achX.toFixed(1)}" cy="${y + 14}" r="4" fill="#F59E0B"/>`
-        + `<text x="${(Math.max(hiX, achX) + 8).toFixed(1)}" y="${y + 14}" fill="var(--text)" font-size="10" font-weight="600">${s.step_bound_us.toFixed(1)}~${s.step_upper_us.toFixed(1)} us</text>`
-        + `<text x="${(Math.max(hiX, achX) + 8).toFixed(1)}" y="${y + 27}" fill="var(--muted)" font-size="9">achievable ${s.step_achievable_us.toFixed(1)} us</text></g>`;
+        + `<text x="${(Math.max(hiX, achX) + 8).toFixed(1)}" y="${y + 14}" fill="var(--text)" font-size="10" font-weight="600">${s.step_bound_us.toFixed(1)}~${s.step_upper_us.toFixed(1)} us${floorSuffix}</text>`
+        + `<text x="${(Math.max(hiX, achX) + 8).toFixed(1)}" y="${y + 27}" fill="var(--muted)" font-size="9">achievable ${s.step_achievable_us.toFixed(1)} us${floorSuffix}</text></g>`;
     }).join('');
     target.innerHTML = `<svg viewBox="0 0 760 214" class="chart-svg" role="img" aria-label="4-Scope Step Timeline">${rows}</svg>`;
   }
@@ -356,15 +587,20 @@
     const cal = hasMeasuredMetric
       ? `<span class="prov-tag prov-tag-MEASURED">MEASURED</span> ${esc(calLabel)}`
       : '<span class="prov-tag prov-tag-ASSUMED">ASSUMED</span> Hardware priors';
-    target.innerHTML = `<div class="wb-exec-card"><div class="wb-exec-row"><span>Inspecting</span><strong>${esc(sc.scope)} (${sc.step_achievable_us.toFixed(1)} us)</strong></div>`
+    const scBind = sc.binding_unit || '-';
+    const scBindHtml = scBind === 'pcie'
+      ? `<span class="badge badge-bind-pcie" title="PCIe Host-to-Device">${esc(scBind)} (PCIe H2D)</span>`
+      : esc(scBind);
+    const floorSuffix = floorSuffixFor(rep);
+    target.innerHTML = `<div class="wb-exec-card"><div class="wb-exec-row"><span>Inspecting</span><strong>${esc(sc.scope)} (${sc.step_achievable_us.toFixed(1)} us${floorSuffix})</strong></div>`
       + `<div class="wb-exec-row"><span>Scope Support</span><strong>${esc(sc.support)}${blk}</strong></div>`
       + `<div class="wb-exec-row"><span>Core Readiness</span><strong>${esc(coreSupport)} (${esc(coreReadyScope)})${coreBlk}</strong></div>`
-      + `<div class="wb-exec-row"><span>Binding</span><strong>${esc(sc.binding_unit || '-')}</strong></div>`
+      + `<div class="wb-exec-row"><span>Binding</span><strong>${scBindHtml}</strong></div>`
       + `<div class="wb-exec-row"><span>Calibration</span><span>${cal}</span></div></div>`
       + `<details class="wb-acc" open><summary>Step-Time Breakdown (Python Server)</summary><div class="wb-acc-body">`
-      + `<div class="wb-formula">strict=${sc.step_floor_strict_us.toFixed(2)} | floor=${sc.step_bound_us.toFixed(2)} | upper=${sc.step_upper_us.toFixed(2)} us
+      + `<div class="wb-formula">strict=${sc.step_floor_strict_us.toFixed(2)} | floor=${sc.step_bound_us.toFixed(2)} | upper=${sc.step_upper_us.toFixed(2)} us${floorSuffix}
 `
-      + `achievable=${sc.step_achievable_us.toFixed(2)}~${sc.step_achievable_upper_us.toFixed(2)} us
+      + `achievable=${sc.step_achievable_us.toFixed(2)}~${sc.step_achievable_upper_us.toFixed(2)} us${floorSuffix}
 `
       + `compute=${sc.compute_us.toFixed(2)} | hbm=${sc.hbm_us.toFixed(2)} | comm=${sc.comm_us.toFixed(2)} | launch=${sc.launch_us.toFixed(2)} | host=${Number(sc.host_head_us || 0).toFixed(2)} us
 `
@@ -393,8 +629,9 @@
         const isInvalid = Boolean(c && String(c.verdict || '').startsWith('invalid_config('));
         const col = isInvalid ? '#DC2626' : ((c && !c.hbm_fits) ? '#7F1D1D' : (COLORS[scN] || '#475569'));
         const txt = isInvalid ? 'INV' : ((c && !c.hbm_fits) ? 'OOM' : (SCOPE_SHORT_LABELS[scN] || scN));
+        const effNote = (c && c.effective_context && c.effective_context > c.context) ? ` (eff ${fmtCtx(c.effective_context)})` : '';
         const tip = c
-          ? `T=${t}, S=${fmtCtx(s)} | Active Tokens/Core: ${c.active_tokens} | verdict=${c.verdict} | physics=${c.recommended_scope} | core_ready=${c.core_ready_scope || 'per_op'} | core_support=${c.core_support || 'baseline'}${(c.core_blockers && c.core_blockers.length) ? ` | blockers=${c.core_blockers.join(', ')}` : ''}`
+          ? `T=${t}, S=${fmtCtx(s)}${effNote} | Active Tokens/Core: ${c.active_tokens} | verdict=${c.verdict} | physics=${c.recommended_scope} | core_ready=${c.core_ready_scope || 'per_op'} | core_support=${c.core_support || 'baseline'}${(c.core_blockers && c.core_blockers.length) ? ` | blockers=${c.core_blockers.join(', ')}` : ''}`
           : `T=${t}, S=${fmtCtx(s)}`;
         body += `<g class="wb-clickable" onclick="wbSelectPhaseCell(${t},${s})"><title>${esc(tip)}</title><rect x="${x + 2}" y="${y + 2}" width="80" height="26" rx="4" fill="${col}" opacity="0.88"/>`
           + `<text x="${x + 42}" y="${y + 19}" text-anchor="middle" fill="#FFF" font-size="10" font-weight="700">${esc(txt)}</text></g>`;
@@ -517,6 +754,39 @@
         setControlVal('ctl-ep', Math.max(1, curEffTp * curDp * curEffPcp));
       }
     }
+    if (wasPrefill !== isPrefill && targetLayout) {
+      const curExec = (el('ctl-execution') && el('ctl-execution').value) || '';
+      const nextLayoutExec = targetLayout.execution != null ? targetLayout.execution : null;
+      if (curExec === '' || (S.layoutExecution != null && curExec === S.layoutExecution)) {
+        setControlVal('ctl-execution', nextLayoutExec != null ? nextLayoutExec : '');
+        S.layoutExecution = nextLayoutExec;
+      } else {
+        S.layoutExecution = null;
+      }
+      const prevInherited = S.layoutHostTableOverrides || {};
+      const nextLayoutTables = toOverrideMap(targetLayout.host_table_hbm_overrides);
+      const nextInherited = {};
+      const phaseTableNodes = hostTableNodes('[data-host-table]');
+      for (const [tn, node] of phaseTableNodes) {
+        const curVal = node.value;
+        const isBaseCli = Object.prototype.hasOwnProperty.call(S.baseHostTableOverrides || {}, tn);
+        const isUntouched = !S.hostTableCleared && !isBaseCli && (
+          curVal === ''
+          || (Object.prototype.hasOwnProperty.call(prevInherited, tn) && (curVal === 'true' || curVal === 'false') && (curVal === 'true') === prevInherited[tn])
+        );
+        if (isUntouched) {
+          const hasNext = Object.prototype.hasOwnProperty.call(nextLayoutTables, tn)
+            && (nextLayoutTables[tn] === true || nextLayoutTables[tn] === false);
+          if (hasNext) {
+            node.value = nextLayoutTables[tn] ? 'true' : 'false';
+            nextInherited[tn] = nextLayoutTables[tn];
+          } else {
+            node.value = '';
+          }
+        }
+      }
+      S.layoutHostTableOverrides = nextInherited;
+    }
     if (batchEl && def.batch != null) {
       const dp = Math.max(1, num('ctl-dp', 1));
       const rawBatch = Math.max(1, isPrefill ? dp : Number(def.batch));
@@ -543,6 +813,8 @@
       spec_tokens: Number(def.spec_tokens != null ? def.spec_tokens : 0),
       kv_split: nextKvSplit,
       layer_groups: nextLayerGroups,
+      layout_execution: targetLayout ? (targetLayout.execution != null ? targetLayout.execution : 'full') : base.layout_execution,
+      layout_host_table_hbm_overrides: targetLayout ? nonEmptyOverrideMapOrNull(targetLayout.host_table_hbm_overrides) : base.layout_host_table_hbm_overrides,
       batch_explicit: !isPrefill,
     };
     S.activeWorkload = null;
@@ -637,6 +909,7 @@
       else if (phase === 'verify') seqTokVal = Number(cell.spec_tokens || 1) + 1;
       else if (phase === 'mixed') seqTokVal = Number(cell.chunk_size || cell.isl || 1);
       else seqTokVal = 1 + Number(cell.spec_tokens || 0);
+      const effCtx = Number((cell && cell.effective_context) || (cell && cell.context) || context);
       S.pinnedWorkload = {
         ...(S.phaseMapRequest || S.pinnedWorkload || {}),
         ...(mapMesh && !S.phaseMapRequest && Array.isArray(mapMesh.layer_groups)
@@ -645,7 +918,7 @@
         phase,
         batch: batchVal,
         isl: Number(cell.isl || context),
-        context: Number(cell.context || context),
+        context: effCtx,
         chunk_size: Number(cell.chunk_size || 0),
         spec_tokens: Number(cell.spec_tokens || 0),
       };
@@ -656,6 +929,7 @@
       seqTokVal = specTok + 1;
       batchVal = Math.max(1, Math.ceil(tokens / (specTok + 1))) * dp;
     }
+    const selCtx = Number((cell && cell.effective_context) || (cell && cell.context) || context);
     if (seqTokEl && (phase === 'prefill' || phase === 'verify' || cell)) {
       const phaseMinSeq = (PHASE_DEFAULTS[phase] && PHASE_DEFAULTS[phase].min_seq_tokens) || 1;
       seqTokEl.min = String(phaseMinSeq);
@@ -663,7 +937,7 @@
       seqTokEl.value = String(seqTokVal);
     }
     if (batchEl) { batchEl.max = String(Math.max(Number(batchEl.max || 1024), batchVal)); batchEl.value = String(batchVal); }
-    if (ctxEl) { ctxEl.max = String(Math.max(Number(ctxEl.max || 1048576), context)); ctxEl.value = String(context); }
+    if (ctxEl) { ctxEl.max = String(Math.max(Number(ctxEl.max || 1048576), selCtx)); ctxEl.value = String(selCtx); }
     window.wbSetStageTab('arena');
     requestAdvise();
   };

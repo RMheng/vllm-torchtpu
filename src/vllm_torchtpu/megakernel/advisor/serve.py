@@ -60,10 +60,13 @@ from .workbench import (
     PhaseMapOptions,
     _build_regime_evals,
     _calibrated_source_label,
+    _mesh_tuple,
+    _serialize_workbench_regimes,
     build_phase_map_payload,
     evaluate_workbench_payload,
     extract_advisor_body_html,
     render_workbench_html,
+    resolve_unoverridden_phase_layout,
     sweep_reference_workload,
 )
 
@@ -128,11 +131,6 @@ def validate_loopback_host(host: str) -> str:
         msg = f"--host must be loopback ({sorted(LOOPBACK_HOSTS)}), got {host!r}"
         raise errors.MegakernelConfigError(msg)
     return cleaned
-
-
-def _workload_from_json(payload: Mapping[str, object]) -> WorkloadSpec:
-    """Construct validated `WorkloadSpec` (with `EfficiencySpec`) from JSON."""
-    return workload_spec_from_mapping(payload)
 
 
 def _validate_upload_filename(raw_name: object) -> str:
@@ -233,11 +231,28 @@ class _WorkbenchServerState:
                     base_workload=self.base_workload, measurements=measurements
                 ),
             )
+            unoverridden_decode = resolve_unoverridden_phase_layout(
+                updated_sweep,
+                DEFAULT_PHASE,
+                profile=self.profile,
+                base_workload=self.base_workload,
+            )
+            unoverridden_prefill = resolve_unoverridden_phase_layout(
+                updated_sweep,
+                "prefill",
+                profile=self.profile,
+                base_workload=self.base_workload,
+            )
             response_dict: dict[str, object] = {
                 "measurements": dict(calibrated_payload),
                 "active": measurements is not None,
                 "measurements_source": _calibrated_source_label(measurements),
-                "regimes": [entry.to_dict() for entry in updated_sweep.regimes],
+                "regimes": _serialize_workbench_regimes(
+                    self.profile,
+                    updated_sweep,
+                    unoverridden_decode,
+                    unoverridden_prefill,
+                ),
                 "regime_evals": _build_regime_evals(
                     self.profile,
                     self.chip_spec,
@@ -379,20 +394,27 @@ def _calibrate_uploaded_bytes(
 
 
 def _default_layout_for_phase(
-    active_sweep: AdvisorSweepReport, body: Mapping[str, object]
+    active_sweep: AdvisorSweepReport,
+    body: Mapping[str, object],
+    *,
+    profile: ModelProfile | None = None,
+    base_workload: WorkloadSpec | None = None,
 ) -> ParallelismRecommendation:
-    """Return the sweep default layout matching the requested serving phase."""
+    """Return the un-overridden sweep layout matching the requested serving phase."""
     raw_phase = body.get("phase")
-    normalized_phase = raw_phase.strip().lower() if type(raw_phase) is str else None
-    if normalized_phase == "prefill" and active_sweep.prefill_parallelism is not None:
-        return active_sweep.prefill_parallelism
-    return active_sweep.parallelism
+    return resolve_unoverridden_phase_layout(
+        active_sweep,
+        raw_phase if type(raw_phase) is str else None,
+        profile=profile,
+        base_workload=base_workload,
+    )
 
 
 def _apply_base_tuning_defaults(
     workload: WorkloadSpec,
     body: Mapping[str, object],
     base_workload: WorkloadSpec,
+    tombstones: frozenset[str] = frozenset(),
 ) -> WorkloadSpec:
     """Apply `base_workload` tuning and efficiency defaults for omitted keys."""
     eff_copy_fields = (
@@ -407,6 +429,7 @@ def _apply_base_tuning_defaults(
         "ring_plan",
         "per_op_step_us",
         "step_coverage",
+        "execution",
     )
     non_nullable_tuning_fields = (
         "kv_split",
@@ -446,16 +469,84 @@ def _apply_base_tuning_defaults(
     for field_name in non_nullable_tuning_fields:
         if body.get(field_name) is None:
             workload_updates[field_name] = base_vars[field_name]
-    return replace(workload, **workload_updates, efficiency=efficiency)
+    return replace(
+        workload,
+        **workload_updates,
+        host_table_hbm_overrides=_merge_server_table_overrides(
+            base_workload, workload.host_table_hbm_overrides, tombstones
+        ),
+        kv_page_size=(
+            workload.kv_page_size
+            if body.get("kv_page_size") is not None
+            else base_workload.kv_page_size
+        ),
+        efficiency=efficiency,
+    )
+
+
+def _extract_server_table_tombstones(
+    body: Mapping[str, object],
+    *,
+    known_tables: frozenset[str] | None = None,
+) -> tuple[dict[str, object], frozenset[str]]:
+    """Strip `None` table tombstones from `body` before strict boolean validation."""
+    sanitized_body = dict(body)
+    raw_overrides = body.get("host_table_hbm_overrides")
+    if not isinstance(raw_overrides, Mapping):
+        return sanitized_body, frozenset()
+    cleaned_overrides: dict[object, object] = {}
+    tombstones_set: set[str] = set()
+    for table_key, table_val in raw_overrides.items():
+        if table_val is None and isinstance(table_key, str) and table_key.strip():
+            tombstones_set.add(table_key.strip())
+        else:
+            cleaned_overrides[table_key] = table_val
+    if known_tables is not None and (unknown := tombstones_set - known_tables):
+        unknown_names = ", ".join(sorted(unknown))
+        msg = f"Unknown host table(s) in host_table_hbm_overrides: {unknown_names}"
+        raise errors.MegakernelConfigError(msg)
+    if not tombstones_set:
+        return sanitized_body, frozenset()
+    if cleaned_overrides:
+        sanitized_body["host_table_hbm_overrides"] = cleaned_overrides
+    else:
+        sanitized_body.pop("host_table_hbm_overrides", None)
+    return sanitized_body, frozenset(tombstones_set)
+
+
+def _merge_server_table_overrides(
+    base_workload: WorkloadSpec | None,
+    request_overrides: tuple[tuple[str, bool], ...] | None,
+    tombstones: frozenset[str] = frozenset(),
+) -> tuple[tuple[str, bool], ...] | None:
+    """Layer CLI host-table overrides beneath explicit JSON overrides."""
+    base_overrides = (
+        None if base_workload is None else base_workload.host_table_hbm_overrides
+    )
+    if request_overrides is None and not tombstones:
+        return base_overrides
+    if request_overrides == () and not tombstones:
+        return ()
+    merged: dict[str, bool] = dict(base_overrides) if base_overrides else {}
+    for table_name in tombstones:
+        merged.pop(table_name, None)
+    if request_overrides:
+        merged.update(request_overrides)
+    return tuple(sorted(merged.items())) if merged else None
 
 
 def _workload_with_server_defaults(
     body: Mapping[str, object],
     base_workload: WorkloadSpec | None,
     layout: ParallelismRecommendation,
+    *,
+    known_tables: frozenset[str] | None = None,
 ) -> WorkloadSpec:
     """Inherit omitted sweep mesh axes and base tuning before JSON overrides."""
-    parsed = workload_spec_from_mapping(body)
+    sanitized_body, tombstones = _extract_server_table_tombstones(
+        body, known_tables=known_tables
+    )
+    parsed = workload_spec_from_mapping(sanitized_body)
     target_layout = ParallelLayout(
         tp=layout.tp if body.get("tp") is None else parsed.tp,
         ep=layout.ep if body.get("ep") is None else parsed.ep,
@@ -468,31 +559,20 @@ def _workload_with_server_defaults(
             if body.get("layer_groups") is None
             else parsed.layer_groups
         ),
+        execution=layout.execution,
+        host_table_hbm_overrides=layout.host_table_hbm_overrides,
     )
     resolved = (
         parsed
         if base_workload is None
-        else _apply_base_tuning_defaults(parsed, body, base_workload)
+        else _apply_base_tuning_defaults(
+            parsed, sanitized_body, base_workload, tombstones
+        )
     )
     with_axes = resolved.with_layout(target_layout, override_layer_groups=True)
     if body.get("kv_split") is not None:
         return replace(with_axes, kv_split=parsed.kv_split)
     return with_axes
-
-
-def _mesh_key(
-    layout: WorkloadSpec | ParallelismRecommendation,
-) -> tuple[int, int, int, int, int, int, tuple[int, ...]]:
-    """Return the 6-axis parallelism and layer-group tuple for equality checks."""
-    return (
-        layout.tp,
-        layout.ep,
-        layout.dp,
-        layout.pp,
-        layout.dcp,
-        layout.pcp,
-        layout.layer_groups,
-    )
 
 
 def _matches_startup_layout(
@@ -501,14 +581,14 @@ def _matches_startup_layout(
     sweep: AdvisorSweepReport,
 ) -> bool:
     """Return True when `workload`'s 6-axis mesh matches a startup sweep layout."""
-    req_mesh = _mesh_key(workload)
-    if req_mesh == _mesh_key(ref):
+    req_mesh = _mesh_tuple(workload)
+    if req_mesh == _mesh_tuple(ref):
         return True
     sat = sweep.saturation_parallelism
     return (
         workload.phase in ("decode", "verify")
         and sat is not None
-        and req_mesh == _mesh_key(sat)
+        and req_mesh == _mesh_tuple(sat)
     )
 
 
@@ -540,6 +620,13 @@ def _matches_startup_bucket_schedule(
         return False
     if not _matches_startup_moe_mode(workload, ref, sweep):
         return False
+    if workload.effective_execution != ref.effective_execution:
+        return False
+    if (
+        workload.effective_host_table_hbm_overrides
+        != ref.effective_host_table_hbm_overrides
+    ):
+        return False
     vmem = (
         workload.vmem_budget_mib
         if workload.vmem_budget_mib is not None
@@ -570,6 +657,10 @@ def _matches_startup_bucket_schedule(
         layer_groups=ref.layer_groups,
         moe_mode=ref.moe_mode,
         moe_mode_explicit=ref.moe_mode_explicit,
+        execution=ref.execution,
+        layout_execution=ref.layout_execution,
+        host_table_hbm_overrides=ref.host_table_hbm_overrides,
+        layout_host_table_hbm_overrides=ref.layout_host_table_hbm_overrides,
         vmem_budget_mib=ref.vmem_budget_mib
         if math.isclose(vmem, ref_vmem, rel_tol=0.0, abs_tol=1e-6)
         else workload.vmem_budget_mib,
@@ -620,11 +711,17 @@ def _dispatch_post_route(
     state: _WorkbenchServerState, route: str, body: Mapping[str, object]
 ) -> tuple[HTTPStatus, dict[str, object]]:
     """Route a decoded JSON POST payload to the matching Python advisor API."""
+    known_tables = frozenset(table.name for table in state.profile.host_tables)
     if route == "/api/advise":
         active_measurements, active_sweep = state.snapshot()
-        default_layout = _default_layout_for_phase(active_sweep, body)
+        default_layout = _default_layout_for_phase(
+            active_sweep,
+            body,
+            profile=state.profile,
+            base_workload=state.base_workload,
+        )
         workload = _workload_with_server_defaults(
-            body, state.base_workload, default_layout
+            body, state.base_workload, default_layout, known_tables=known_tables
         )
         return HTTPStatus.OK, evaluate_workbench_payload(
             state.profile,
@@ -634,9 +731,14 @@ def _dispatch_post_route(
         )
     if route == "/api/phase_map":
         active_measurements, active_sweep = state.snapshot()
-        default_layout = _default_layout_for_phase(active_sweep, body)
+        default_layout = _default_layout_for_phase(
+            active_sweep,
+            body,
+            profile=state.profile,
+            base_workload=state.base_workload,
+        )
         workload = _workload_with_server_defaults(
-            body, state.base_workload, default_layout
+            body, state.base_workload, default_layout, known_tables=known_tables
         )
         matches_startup = _matches_startup_bucket_schedule(workload, active_sweep)
         payload = build_phase_map_payload(
@@ -724,7 +826,7 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
         """Serialize `payload` as strict UTF-8 JSON and transmit."""
         self._send_bytes(
             status,
-            json.dumps(payload, allow_nan=False).encode("utf-8"),
+            json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8"),
             "application/json; charset=utf-8",
         )
 

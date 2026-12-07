@@ -213,6 +213,7 @@ __all__ = [
     "scope_ui_status",
     "validate_table_overrides_tuple",
     "workload_spec_from_mapping",
+    "workload_spec_from_serialized",
 ]
 
 
@@ -1899,6 +1900,7 @@ class AdvisorReport:
     microbatches: int = 0
     execution: ExecutionMode = "full"
     host_table_hbm_overrides: tuple[tuple[str, bool], ...] = ()
+    kv_page_size: int | None = None
     host_table_summary: tuple[str, ...] = field(default=(), repr=False)
     measurements_source: str = field(default="", repr=False)
     eval_moe_mode: str = field(default="", repr=False)
@@ -1913,6 +1915,8 @@ class AdvisorReport:
         payload.pop("measurements_source", None)
         payload.pop("eval_moe_mode", None)
         payload.pop("host_table_summary", None)
+        if payload.get("kv_page_size") is None:
+            payload.pop("kv_page_size", None)
         _strip_internal_scope_fields(payload)
         return payload
 
@@ -2407,3 +2411,8 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
         layout_host_table_hbm_overrides=layout_host_table_hbm_overrides,
         kv_page_size=opt_int_field(payload, "kv_page_size", defaults.kv_page_size),
     )
+
+
+def workload_spec_from_serialized(payload: Mapping[str, object]) -> WorkloadSpec:
+    """Parse a serialized regime workload mapping into a `WorkloadSpec`."""
+    return workload_spec_from_mapping(payload)

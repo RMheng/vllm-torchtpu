@@ -29,14 +29,23 @@ from xml.parsers import expat
 
 import pytest
 
-from tests.megakernel.advisor_test_helpers import find_regime_by_label_prefix
+from tests.megakernel.advisor_test_helpers import (
+    build_engram_host_table,
+    build_host_table_profile,
+    build_override_sweep_pair,
+    find_regime_by_label_prefix,
+    make_hf_config,
+    make_sparse_spec,
+    make_workload,
+    register_synthetic_config,
+)
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import assets, cli, constants
 from vllm_torchtpu.megakernel.advisor import report as advisor_report_mod
 from vllm_torchtpu.megakernel.advisor import specs as advisor_specs
 from vllm_torchtpu.megakernel.advisor.__main__ import _run_cli_entrypoint
 from vllm_torchtpu.megakernel.advisor.cli import _explicit_flags_in_argv
-from vllm_torchtpu.megakernel.advisor.report import _vmem_tick_series
+from vllm_torchtpu.megakernel.advisor.report import _model_fact_rows, _vmem_tick_series
 from vllm_torchtpu.megakernel.core import errors
 
 if TYPE_CHECKING:
@@ -2142,7 +2151,7 @@ def test_html_sweep_annotates_pp_rows_with_stage_and_e2e_pipeline() -> None:
     assert "VMEM" not in pp_svgs[0]
     assert "VMEM" not in pp_svgs[1]
     assert 'fill="#131722" fill-opacity="0.88" rx="3"' in pp_svgs[0]
-    assert "whole_step scratchpad ceiling" in pp_svgs[1]
+    assert "layer_group scratchpad ceiling" in pp_svgs[1]
     assert "single_layer scratchpad ceiling" in pp_svgs[1]
     assert "past the scratchpad ceiling" in pp_svgs[1]
     assert (
@@ -2963,3 +2972,816 @@ def test_single_scope_band_svg_domain_uses_step_bound_not_strict_floor() -> None
     circle_xs = [float(node.attrib["cx"]) for node in elements if node.tag == "circle"]
     x_start = min(grid_xs)
     assert min(circle_xs) - x_start < max_left_offset_px
+
+
+def _capture_report_evaluate_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[advisor_specs.WorkloadSpec]:
+    """Install a spy on `report.evaluate_scopes` and return recorded workloads."""
+    seen_workloads: list[advisor_specs.WorkloadSpec] = []
+    original_evaluate_scopes = advisor_report_mod.evaluate_scopes
+
+    def _spy_evaluate_scopes(
+        profile_arg: advisor.ModelProfile,
+        workload_arg: advisor_specs.WorkloadSpec,
+        chip_arg: advisor.ChipSpec,
+    ) -> tuple[advisor.ScopeEstimate, ...]:
+        """Record workloads evaluated by report tick builders."""
+        seen_workloads.append(workload_arg)
+        return original_evaluate_scopes(profile_arg, workload_arg, chip_arg)
+
+    monkeypatch.setattr(advisor_report_mod, "evaluate_scopes", _spy_evaluate_scopes)
+    return seen_workloads
+
+
+def _json_scope_map(report_mapping: dict[str, object]) -> dict[str, dict[str, object]]:
+    """Index serialized scope dictionaries in a JSON or HTML seed report by name."""
+    raw_scopes = advisor_specs.as_sequence(report_mapping.get("scopes"))
+    assert raw_scopes is not None
+    indexed: dict[str, dict[str, object]] = {}
+    for entry in raw_scopes:
+        scope_dict = advisor_specs.as_mapping(entry)
+        assert scope_dict is not None
+        indexed[str(scope_dict["scope"])] = dict(scope_dict)
+    return indexed
+
+
+def _extract_workbench_seed(html_path: Path) -> tuple[str, dict[str, object]]:
+    """Read exported workbench HTML text and parse the embedded `advisor-data` JSON."""
+    html_text = html_path.read_text(encoding="utf-8")
+    seed_match = re.search(
+        r'<script id="advisor-data" type="application/json">(.*?)</script>',
+        html_text,
+        re.DOTALL,
+    )
+    assert seed_match is not None
+    parsed_seed = advisor_specs.as_mapping(json.loads(seed_match.group(1)))
+    assert parsed_seed is not None
+    return html_text, dict(parsed_seed)
+
+
+def _seed_regime_by_phase(
+    seed: dict[str, object], phase_name: str
+) -> dict[str, object]:
+    """Return the first serialized regime entry matching `phase_name` in `seed`."""
+    regimes_seq = advisor_specs.as_sequence(seed.get("regimes"))
+    assert regimes_seq is not None
+    for entry in regimes_seq:
+        regime_dict = advisor_specs.as_mapping(entry)
+        if regime_dict is not None and regime_dict.get("phase") == phase_name:
+            return dict(regime_dict)
+    msg = f"No regime with phase={phase_name!r} in exported HTML seed"
+    raise AssertionError(msg)
+
+
+def test_serve_export_html_wires_host_table_hbm_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify `serve --host-table-hbm --export-html` wires overrides into seed HTML."""
+    ple_config = make_hf_config(
+        "dense",
+        num_layers=8,
+        hidden_size=2560,
+        text_overrides={
+            "intermediate_size": 7680,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "vocab_size": 248320,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 2560,
+            "ple_conv_kernel_size": 4,
+            "ngram_vocab_size_base": 100_000,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "make_ngram_vocab_size_divisible_by": 128,
+        },
+    )
+    ple_model = "synthetic-ple-html-export"
+    ple_config_path = register_synthetic_config(
+        monkeypatch, tmp_path / ple_model, ple_model, ple_config
+    )
+    ple_html_results: dict[str, tuple[str, dict[str, object]]] = {}
+    for ple_hbm_flag in ("false", "true"):
+        html_out = tmp_path / f"ple_{ple_hbm_flag}.html"
+        assert (
+            cli.main(
+                [
+                    "serve",
+                    "--config",
+                    str(ple_config_path),
+                    "--execution",
+                    "full",
+                    "--host-table-hbm",
+                    f"ple={ple_hbm_flag}",
+                    "--export-html",
+                    str(html_out),
+                ]
+            )
+            == 0
+        )
+        ple_html_results[ple_hbm_flag] = _extract_workbench_seed(html_out)
+
+    ple_false_html, ple_false_seed = ple_html_results["false"]
+    ple_true_html, ple_true_seed = ple_html_results["true"]
+    assert "fusion_break" in ple_false_html
+    assert "fusion_break" not in ple_true_html
+    ple_false_decode = _json_scope_map(_seed_regime_by_phase(ple_false_seed, "decode"))
+    ple_true_decode = _json_scope_map(_seed_regime_by_phase(ple_true_seed, "decode"))
+    assert ple_false_decode["whole_step"]["feasible"] is False
+    assert "fusion_break" in (
+        advisor_specs.as_sequence(ple_false_decode["whole_step"]["blockers"]) or ()
+    )
+    assert ple_true_decode["whole_step"]["feasible"] is True
+
+
+def test_serve_export_html_wires_execution_ced_and_rejects_unknown_table(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify `serve --execution --export-html` wires CED and rejects bad tables."""
+    bad_export_html = tmp_path / "serve_bad_host_table.html"
+    with pytest.raises(
+        errors.MegakernelConfigError,
+        match=r"Unknown host table override\(s\): nonexistent_table",
+    ):
+        cli.main(
+            [
+                "serve",
+                "--model",
+                "qwen3.5-397b",
+                "--host-table-hbm",
+                "nonexistent_table=true",
+                "--export-html",
+                str(bad_export_html),
+            ]
+        )
+
+    ced_model = "synthetic-ced-html-export"
+    ced_config = make_hf_config(
+        "csa", num_layers=40, ced_boundary=20, sliding_window=128
+    )
+    ced_config_path = register_synthetic_config(
+        monkeypatch, tmp_path / ced_model, ced_model, ced_config
+    )
+    ced_html_results: dict[str, tuple[str, dict[str, object]]] = {}
+    for execution_mode in ("full", "ced"):
+        html_out = tmp_path / f"ced_{execution_mode}.html"
+        assert (
+            cli.main(
+                [
+                    "serve",
+                    "--config",
+                    str(ced_config_path),
+                    "--execution",
+                    execution_mode,
+                    "--export-html",
+                    str(html_out),
+                ]
+            )
+            == 0
+        )
+        ced_html_results[execution_mode] = _extract_workbench_seed(html_out)
+
+    ced_full_html, ced_full_seed = ced_html_results["full"]
+    ced_active_html, ced_active_seed = ced_html_results["ced"]
+    assert "fusion_break" not in ced_full_html
+    assert "fusion_break" in ced_active_html
+    full_prefill = _json_scope_map(_seed_regime_by_phase(ced_full_seed, "prefill"))
+    ced_prefill = _json_scope_map(_seed_regime_by_phase(ced_active_seed, "prefill"))
+    assert full_prefill["whole_step"]["feasible"] is True
+    assert ced_prefill["whole_step"]["feasible"] is False
+    assert "fusion_break" in (
+        advisor_specs.as_sequence(ced_prefill["whole_step"]["blockers"]) or ()
+    )
+    assert advisor_specs.scalar_float(
+        ced_prefill["per_op"]["compute_us"], "compute_us"
+    ) < advisor_specs.scalar_float(full_prefill["per_op"]["compute_us"], "compute_us")
+
+
+@pytest.mark.parametrize(
+    "case_mode",
+    [
+        pytest.param("layout_inheritance", id="layout_inheritance_and_align_batch"),
+        pytest.param(
+            "explicit_serialized", id="explicit_serialized_overrides_and_kv_page_size"
+        ),
+    ],
+)
+def test_vmem_ticks_propagate_execution_and_overrides_in_html(
+    case_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify VMEM tick workloads honor layout inheritance and explicit overrides."""
+    if case_mode == "layout_inheritance":
+        _, _, _, target_sweep, no_override_sweep = build_override_sweep_pair(
+            "override-vmem-tick-test"
+        )
+        expected_execution: constants.ExecutionMode = "ced"
+        expected_overrides: tuple[tuple[str, bool], ...] = (("engram_l1", True),)
+        expected_kv_page_size: int | None = None
+    else:
+        small_page_size = constants.TURBOQUANT_SUPPORTED_PAGE_SIZES[0]
+        _, _, _, ced_override_sweep, no_override_sweep = build_override_sweep_pair(
+            "serialized-override-ticks-test"
+        )
+        updated_regimes = []
+        for entry in ced_override_sweep.regimes:
+            if entry.label.startswith("Decode Med"):
+                workload_copy = dict(entry.workload)
+                workload_copy["execution"] = "full"
+                workload_copy["layout_execution"] = "ced"
+                workload_copy["host_table_hbm_overrides"] = [["engram_l1", False]]
+                workload_copy["layout_host_table_hbm_overrides"] = [["engram_l1", True]]
+                workload_copy["kv_page_size"] = small_page_size
+                updated_regimes.append(
+                    dataclasses.replace(entry, workload=workload_copy)
+                )
+            else:
+                updated_regimes.append(entry)
+        target_sweep = dataclasses.replace(
+            ced_override_sweep, regimes=tuple(updated_regimes)
+        )
+        expected_execution = "full"
+        expected_overrides = (("engram_l1", False),)
+        expected_kv_page_size = small_page_size
+
+    seen_tick_workloads = _capture_report_evaluate_scopes(monkeypatch)
+    rendered_html = advisor_report_mod.render_advisor_html(target_sweep)
+    assert seen_tick_workloads
+    assert all(
+        tick_workload.effective_execution == expected_execution
+        for tick_workload in seen_tick_workloads
+    )
+    assert all(
+        tick_workload.effective_host_table_hbm_overrides == expected_overrides
+        for tick_workload in seen_tick_workloads
+    )
+    if expected_kv_page_size is not None:
+        assert all(
+            tick_workload.kv_page_size == expected_kv_page_size
+            for tick_workload in seen_tick_workloads
+        )
+        assert "Adaptive Weight Ring (2,0)" in rendered_html
+    else:
+        assert "Adaptive Weight Ring (2,0)" not in rendered_html
+        assert "Adaptive Weight Ring (2,0)" in advisor_report_mod.render_advisor_html(
+            no_override_sweep
+        )
+
+
+def test_layer_group_row_cap_renders_in_report_svg() -> None:
+    """Verify layer_group row cap values and distinct #56B4E9 ceiling color in SVG."""
+    engram_l1 = build_engram_host_table(shard_axis="tp")
+    profile = build_host_table_profile(
+        "layer-group-row-cap-svg-test", host_tables=(engram_l1,)
+    )
+    tpu7x = advisor.resolve_chip_spec("tpu7x")
+    capped_sweep = advisor.advise_regimes(
+        profile,
+        tpu7x,
+        options=advisor.RegimeSweepOptions(
+            tp=8,
+            dp=1,
+            base_workload=make_workload(max_rows_per_call=CUSTOM_ROW_CAP),
+        ),
+    )
+    assert capped_sweep.vmem_reference_scope == "layer_group"
+    assert capped_sweep.max_vmem_tokens <= CUSTOM_ROW_CAP
+    uncapped_sweep = advisor.advise_regimes(
+        profile, tpu7x, options=advisor.RegimeSweepOptions(tp=8, dp=1)
+    )
+    raw_max = uncapped_sweep.max_vmem_tokens
+    assert raw_max > capped_sweep.max_vmem_tokens
+    html_doc = advisor_report_mod.render_advisor_html(capped_sweep)
+    svgs = SVG_BLOCK_RE.findall(html_doc)
+    first_svg, dot_svg = svgs[0], svgs[1]
+    assert f"row cap &lt; {raw_max} scratchpad" in first_svg
+    expected_passes = math.ceil(64 / capped_sweep.max_vmem_tokens)
+    assert f"{expected_passes}p cap" in first_svg
+    assert 'fill="#F59E0B"' in first_svg
+    layer_group_color = constants.SCOPE_MARKS["layer_group"][0]
+    assert "layer_group scratchpad ceiling" in dot_svg
+    assert f'stroke="{layer_group_color}"' in dot_svg
+
+
+@dataclasses.dataclass(frozen=True)
+class DotPlotSweepCheck:
+    """Expected legend and tooltip assertions for one rendered `AdvisorSweepReport`."""
+
+    sweep: advisor.AdvisorSweepReport
+    expected_ref_scope: str
+    legend_counts: dict[str, int] = dataclasses.field(default_factory=dict)
+    absent_substrings: tuple[str, ...] = ()
+    row_tooltips: tuple[tuple[str, str, str | None], ...] = ()
+    tooltip_counts: tuple[tuple[str, str, int], ...] = ()
+    check_html_tooltips: bool = False
+
+
+def _regime_scope_vmem_tokens(
+    sweep: advisor.AdvisorSweepReport, label_prefix: str, scope_name: str
+) -> tuple[str, int]:
+    """Return `(regime.label, max_vmem_tokens)` for a regime prefix and scope."""
+    regime_entry = next(
+        entry for entry in sweep.regimes if entry.label.startswith(label_prefix)
+    )
+    scope_dict = next(
+        scope for scope in regime_entry.scopes if scope["scope"] == scope_name
+    )
+    return regime_entry.label, int(str(scope_dict["max_vmem_tokens"]))
+
+
+def _build_dot_plot_checks(case_key: str) -> tuple[DotPlotSweepCheck, ...]:
+    """Build sweep-rendering checks for one parameterized dot-plot scenario."""
+    tp_ranks = 8
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    if case_key == "reference_scope_legend_and_tooltips":
+        layer_group_profile = build_host_table_profile(
+            "layer-group-dot-plot-svg",
+            host_tables=(build_engram_host_table(shard_axis="tp"),),
+        )
+        layer_group_sweep = advisor.advise_regimes(
+            layer_group_profile,
+            chip_spec,
+            options=advisor.RegimeSweepOptions(tp=tp_ranks, dp=1),
+        )
+        whole_sweep = advisor.advise_regimes(
+            "qwen3.5-397b", chip_spec, options=advisor.RegimeSweepOptions(tp=tp_ranks)
+        )
+        return (
+            DotPlotSweepCheck(
+                sweep=layer_group_sweep,
+                expected_ref_scope="layer_group",
+                legend_counts={
+                    "layer_group scratchpad ceiling (this row&#x27;s layout)": 1
+                },
+                absent_substrings=("whole_step scratchpad ceiling",),
+                row_tooltips=(("Decode Med", "layer_group", None),),
+                check_html_tooltips=True,
+            ),
+            DotPlotSweepCheck(
+                sweep=whole_sweep,
+                expected_ref_scope="whole_step",
+                legend_counts={
+                    "whole_step scratchpad ceiling (this row&#x27;s layout)": 1
+                },
+            ),
+        )
+    if case_key == "single_layer_omits_or_splits_multi_layer_legend":
+        tight_sweep = advisor.advise_regimes(
+            "qwen3.5-397b",
+            chip_spec,
+            options=advisor.RegimeSweepOptions(
+                tp=tp_ranks, base_workload=make_workload(vmem_budget_mib=6.0)
+            ),
+        )
+        layer_group_profile = build_host_table_profile(
+            "single-ref-with-layer-group-rows",
+            host_tables=(build_engram_host_table(shard_axis="tp"),),
+        )
+        single_ref_sweep = dataclasses.replace(
+            advisor.advise_regimes(
+                layer_group_profile,
+                chip_spec,
+                options=advisor.RegimeSweepOptions(tp=tp_ranks, dp=1),
+            ),
+            vmem_reference_scope="single_layer",
+        )
+        return (
+            DotPlotSweepCheck(
+                sweep=tight_sweep,
+                expected_ref_scope="single_layer",
+                legend_counts={
+                    "single_layer scratchpad ceiling (this row&#x27;s layout)": 1
+                },
+                absent_substrings=(
+                    "whole_step scratchpad ceiling",
+                    "layer_group scratchpad ceiling",
+                ),
+            ),
+            DotPlotSweepCheck(
+                sweep=single_ref_sweep,
+                expected_ref_scope="single_layer",
+                legend_counts={
+                    "single_layer scratchpad ceiling (this row&#x27;s layout)": 1,
+                    "layer_group scratchpad ceiling (this row&#x27;s layout)": 1,
+                },
+                row_tooltips=(("Decode Med", "layer_group", None),),
+                tooltip_counts=(("Decode Med", "single_layer", 1),),
+            ),
+        )
+    ced_profile = build_host_table_profile(
+        "ced-dot-plot-mixed-scopes",
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1024.0,
+            select_tokens=512,
+        ),
+        host_tables=(build_engram_host_table(),),
+    )
+    ced_sweep = advisor.advise_regimes(
+        ced_profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(
+            tp=1,
+            dp=8,
+            ep=8,
+            base_workload=make_workload(
+                execution="ced", host_table_hbm_overrides=(("engram_l1", True),)
+            ),
+        ),
+    )
+    return (
+        DotPlotSweepCheck(
+            sweep=ced_sweep,
+            expected_ref_scope="whole_step",
+            legend_counts={
+                "whole_step scratchpad ceiling (this row&#x27;s layout)": 1,
+                "layer_group scratchpad ceiling (this row&#x27;s layout)": 1,
+            },
+            absent_substrings=("whole_step / layer_group scratchpad ceiling",),
+            row_tooltips=(
+                ("Decode Med", "whole_step", "layer_group"),
+                ("Mixed Decode+Prefill", "layer_group", "whole_step"),
+                ("Long Prefill", "layer_group", "whole_step"),
+            ),
+        ),
+    )
+
+
+def _assert_dot_plot_sweep(check: DotPlotSweepCheck) -> None:
+    """Render SVG/HTML for `check.sweep` and assert legend and tooltip text."""
+    assert check.sweep.vmem_reference_scope == check.expected_ref_scope
+    svg = advisor_report_mod.render_regime_dot_plot_svg(check.sweep)
+    html_text = (
+        advisor_report_mod.render_advisor_html(check.sweep)
+        if check.check_html_tooltips
+        else ""
+    )
+    for legend_text, expected_count in check.legend_counts.items():
+        assert svg.count(legend_text) == expected_count
+    for absent_text in check.absent_substrings:
+        assert absent_text not in svg
+    for label_prefix, present_scope, absent_scope in check.row_tooltips:
+        row_label, max_tokens = _regime_scope_vmem_tokens(
+            check.sweep, label_prefix, present_scope
+        )
+        tooltip = (
+            f"{row_label}: {present_scope} scratchpad ceiling"
+            f" = {max_tokens:,} tokens/core"
+        )
+        assert tooltip in svg
+        if check.check_html_tooltips:
+            assert tooltip in html_text
+        if absent_scope is not None:
+            assert f"{row_label}: {absent_scope} scratchpad ceiling" not in svg
+    for label_prefix, scope_name, expected_count in check.tooltip_counts:
+        row_label = next(
+            entry.label
+            for entry in check.sweep.regimes
+            if entry.label.startswith(label_prefix)
+        )
+        assert (
+            svg.count(f"{row_label}: {scope_name} scratchpad ceiling =")
+            == expected_count
+        )
+
+
+@pytest.mark.parametrize(
+    "case_key",
+    [
+        "reference_scope_legend_and_tooltips",
+        "single_layer_omits_or_splits_multi_layer_legend",
+        "mixed_whole_step_and_layer_group_ced",
+    ],
+)
+def test_dot_plot_legend_and_tooltips(case_key: str) -> None:
+    """Verify SVG dot plot legend and tooltips across reference and mixed scopes."""
+    for sweep_check in _build_dot_plot_checks(case_key):
+        _assert_dot_plot_sweep(sweep_check)
+
+
+def test_render_advisor_html_rejects_malformed_serialized_execution() -> None:
+    """Verify render_advisor_html fails closed on malformed serialized execution."""
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    sweep = advisor.advise_regimes(
+        "qwen3.5-397b",
+        chip_spec,
+        options=advisor.RegimeSweepOptions(tp=8),
+    )
+    updated_regimes = []
+    for entry in sweep.regimes:
+        if entry.label.startswith("Decode Med"):
+            workload_copy = dict(entry.workload)
+            workload_copy["execution"] = "not_an_execution_mode"
+            updated_regimes.append(dataclasses.replace(entry, workload=workload_copy))
+        else:
+            updated_regimes.append(entry)
+    bad_sweep = dataclasses.replace(sweep, regimes=tuple(updated_regimes))
+    with pytest.raises(errors.MegakernelConfigError, match="execution"):
+        advisor_report_mod.render_advisor_html(bad_sweep)
+
+
+def test_facts_ledger_fields_and_pcie_binding_badge_render_in_html() -> None:
+    """Verify Facts Ledger host-table, sparse, and PCIe binding badge rendering."""
+    heavy_pcie = build_engram_host_table(
+        name="pcie_engram",
+        layers=(1,),
+        table_bytes_total=64 * 1024**3,
+        h2d_bytes_per_token=20_000_000.0,
+    )
+    hc_spec = advisor_specs.HyperConnectionSpec(
+        kind="mhc", num_streams=4, sinkhorn_iters=10
+    )
+    ext_profile = dataclasses.replace(
+        build_host_table_profile(
+            "ext-facts-and-pcie-test",
+            num_layers=40,
+            ced_boundary=20,
+            sparse_attn=make_sparse_spec(
+                kind="csa",
+                window_tokens=128,
+                window_bytes_per_token=1024.0,
+                select_tokens=512,
+            ),
+            host_tables=(heavy_pcie,),
+        ),
+        hyper_connection=hc_spec,
+        kv_dtype="turboquant_4bit_nc",
+    )
+    small_page = constants.TURBOQUANT_SUPPORTED_PAGE_SIZES[0]
+    sweep = advisor.advise_regimes(
+        ext_profile,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            tp=8,
+            dp=1,
+            base_workload=make_workload(kv_page_size=small_page),
+        ),
+    )
+    sweep_html = advisor_report_mod.render_advisor_html(sweep)
+    for expected_fact in (
+        "Sparse Attention",
+        "kind=csa, window=128, select=512",
+        "CED Boundary",
+        "20 / 40 layers",
+        "Hyper-Connections",
+        "kind=mhc, streams=4, sinkhorn_iters=10",
+        "Host Lookup Tables",
+        "pcie_engram (cpu, layers=1,",
+        "KV Cache Page Size",
+        f"{small_page} tokens",
+        "badge-bind-pcie",
+        "pcie (PCIe H2D)",
+    ):
+        assert expected_fact in sweep_html
+
+    single_report = advisor.advise(
+        ext_profile,
+        make_workload("decode", batch=16, tp=8, dp=1, kv_page_size=small_page),
+        "tpu7x",
+    )
+    assert single_report.binding_unit == "pcie"
+    single_html = advisor_report_mod.render_advisor_html(single_report)
+    assert "badge-bind-pcie" in single_html
+    assert "pcie (PCIe H2D)" in single_html
+
+
+def test_facts_ledger_respects_host_table_overrides_and_turboquant_gate() -> None:
+    """Verify facts-ledger table residency overrides and strict TurboQuant gating."""
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    base_profile = build_host_table_profile(
+        "facts-ledger-override-gate",
+        num_layers=8,
+        host_tables=(
+            build_engram_host_table(
+                name="ple_table",
+                layers=(1,),
+                table_bytes_total=2_000_000_000,
+                hbm_resident=True,
+            ),
+        ),
+    )
+    small_page = constants.TURBOQUANT_SUPPORTED_PAGE_SIZES[0]
+    cpu_override_sweep = advisor.advise_regimes(
+        base_profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(
+            tp=8,
+            dp=1,
+            base_workload=make_workload(
+                host_table_hbm_overrides=(("ple_table", False),),
+                kv_page_size=small_page,
+            ),
+        ),
+    )
+    cpu_override_html = advisor_report_mod.render_advisor_html(cpu_override_sweep)
+    assert "ple_table (cpu," in cpu_override_html
+    assert "ple_table (hbm," not in cpu_override_html
+    assert "KV Cache Page Size" not in cpu_override_html
+    assert "TurboQuant 4-bit" not in cpu_override_html
+
+    cpu_default_profile = build_host_table_profile(
+        "facts-ledger-hbm-override",
+        num_layers=8,
+        host_tables=(
+            build_engram_host_table(
+                name="ple_table",
+                layers=(1,),
+                table_bytes_total=2_000_000_000,
+                hbm_resident=False,
+            ),
+        ),
+    )
+    hbm_override_sweep = advisor.advise_regimes(
+        cpu_default_profile,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(
+            tp=8,
+            dp=1,
+            base_workload=make_workload(
+                host_table_hbm_overrides=(("ple_table", True),),
+            ),
+        ),
+    )
+    hbm_override_html = advisor_report_mod.render_advisor_html(hbm_override_sweep)
+    assert "ple_table (hbm," in hbm_override_html
+    assert "ple_table (cpu," not in hbm_override_html
+
+    mixed_case_tq = dataclasses.replace(base_profile, kv_dtype="TurboQuant_4Bit_NC")
+    tq_rows = _model_fact_rows(mixed_case_tq, {}, kv_page_size=small_page)
+    assert any(
+        label == "KV Cache Page Size" and f"{small_page} tokens" in val
+        for label, val, _ in tq_rows
+    )
+    tq_sweep = advisor.advise_regimes(
+        dataclasses.replace(base_profile, kv_dtype="turboquant_4bit_nc"),
+        chip_spec,
+        options=advisor.RegimeSweepOptions(
+            tp=8,
+            dp=1,
+            base_workload=make_workload(kv_page_size=small_page),
+        ),
+    )
+    tq_html = advisor_report_mod.render_advisor_html(tq_sweep)
+    assert "KV Cache Page Size" in tq_html
+    assert f"{small_page} tokens" in tq_html
+
+
+def test_hbm_oom_verdict_renders_red_badge_not_neutral_scope_pill() -> None:
+    """Verify `hbm_oom` renders red HBM OOM badges rather than neutral scope pills."""
+    oom_report = advisor.advise(
+        "kimi-k3",
+        advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8),
+        "tpu7x",
+    )
+    assert oom_report.verdict == "hbm_oom"
+    single_html = advisor_report_mod.render_advisor_html(oom_report)
+    single_body = re.sub(
+        r"<style\b[^>]*>.*?</style>", "", single_html, flags=re.DOTALL | re.IGNORECASE
+    )
+    assert '<span class="verdict-tag verdict-invalid">HBM OOM</span>' in single_body
+    assert "verdict-separate" not in single_body
+
+    oom_sweep = advisor.advise_regimes(
+        "kimi-k3",
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(tp=8, ep=8),
+    )
+    assert any(entry.verdict == "hbm_oom" for entry in oom_sweep.regimes)
+    sweep_html = advisor_report_mod.render_advisor_html(oom_sweep)
+    sweep_body = re.sub(
+        r"<style\b[^>]*>.*?</style>", "", sweep_html, flags=re.DOTALL | re.IGNORECASE
+    )
+    assert '<span class="verdict-tag verdict-invalid">HBM OOM</span>' in sweep_body
+    assert "SEPARATE OPS" not in sweep_body
+
+
+def test_sweep_html_renders_binding_unit_and_scopes_column() -> None:
+    """Verify sweep HTML shows `bind:` for non-PCIe units and scopes Binding Unit."""
+    sweep = advisor.advise_regimes("qwen3.5-397b", "tpu7x")
+    sweep_html = advisor_report_mod.render_advisor_html(sweep)
+    assert "<th>Binding Unit</th>" in sweep_html
+    for entry in sweep.regimes:
+        expected_bind = (
+            "pcie (PCIe H2D)"
+            if entry.binding_unit == "pcie"
+            else f"<code>{html.escape(entry.binding_unit)}</code>"
+        )
+        assert f"bind: {expected_bind}" in sweep_html
+
+
+def test_single_and_sweep_surfaces_expose_exec_tables_meas_and_page_size(
+    tmp_path: Path,
+) -> None:
+    """Verify single/sweep surfaces show execution, tables, source, and page size."""
+    ple_tbl = build_engram_host_table(
+        name="ple_surface_tbl", layers=(1,), table_bytes_total=2_000_000_000
+    )
+    tq_profile = dataclasses.replace(
+        build_host_table_profile(
+            "surface-parity-tq",
+            num_layers=8,
+            ced_boundary=4,
+            sparse_attn=make_sparse_spec(
+                kind="csa",
+                window_tokens=128,
+                window_bytes_per_token=1024.0,
+                select_tokens=512,
+            ),
+            host_tables=(ple_tbl,),
+        ),
+        kv_dtype="turboquant_4bit_nc",
+    )
+    small_page = constants.TURBOQUANT_SUPPORTED_PAGE_SIZES[0]
+    meas_path = tmp_path / "meas.json"
+    meas_path.write_text(
+        json.dumps(
+            {
+                "schema": constants.MEASUREMENTS_SCHEMA,
+                "source": {"kind": "xprof_trace", "pp": 1, "desc": "cal-surface-check"},
+                "launch_gap_us": {"p50": 1.2, "p90": 1.8},
+            }
+        ),
+        encoding="utf-8",
+    )
+    wl = make_workload(
+        "decode",
+        batch=16,
+        tp=8,
+        dp=1,
+        execution="ced",
+        host_table_hbm_overrides=(("ple_surface_tbl", False),),
+        kv_page_size=small_page,
+    )
+    report = advisor.advise(tq_profile, wl, "tpu7x", measurements=meas_path)
+    single_html = advisor_report_mod.render_advisor_html(report)
+    single_text = advisor.format_advisor_summary(report)
+    single_json = report.to_dict()
+    for token in (
+        "Execution:",
+        "ced",
+        "ple_surface_tbl",
+        "residency=cpu",
+        f"{small_page} tokens",
+        "meas.json",
+    ):
+        assert token in single_html
+        assert token in single_text
+    assert single_json["kv_page_size"] == small_page
+
+    sweep = advisor.advise_regimes(
+        tq_profile,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            tp=8,
+            dp=1,
+            base_workload=wl,
+            measurements=meas_path,
+        ),
+    )
+    sweep_text = advisor.format_regime_table(sweep)
+    assert f"KV Cache Page Size: {small_page} tokens" in sweep_text
+
+    std_report = advisor.advise("qwen3.5-397b", make_workload(), "tpu7x")
+    assert "kv_page_size" not in std_report.to_dict()
+    std_html = advisor_report_mod.render_advisor_html(std_report)
+    assert "KV Cache Page Size" not in std_html
+    assert "KV Cache Page Size" not in advisor.format_advisor_summary(std_report)
+
+
+def test_sweep_html_surfaces_vmem_reference_scope_and_empty_regime_overrides() -> None:
+    """Verify Ceiling KPI, Chart 1 scope label, and empty-regime table overrides."""
+    ple_tbl = build_engram_host_table(
+        name="empty_regime_ple", layers=(1,), table_bytes_total=2_000_000_000
+    )
+    profile = build_host_table_profile(
+        "empty-regime-override-check",
+        num_layers=8,
+        ced_boundary=4,
+        host_tables=(ple_tbl,),
+    )
+    base_sweep = advisor.advise_regimes(
+        profile,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            tp=8,
+            dp=1,
+            base_workload=make_workload(
+                host_table_hbm_overrides=(("empty_regime_ple", False),)
+            ),
+        ),
+    )
+    empty_sweep = dataclasses.replace(
+        base_sweep,
+        regimes=(),
+        vmem_reference_scope="layer_group",
+    )
+    empty_html = advisor_report_mod.render_advisor_html(empty_sweep)
+    assert "Scope: <code>layer_group</code>" in empty_html
+    assert "Token Ceiling (layer_group, decode layout" in empty_html
+    assert "empty_regime_ple (cpu," in empty_html
+    assert "empty_regime_ple (hbm," not in empty_html
