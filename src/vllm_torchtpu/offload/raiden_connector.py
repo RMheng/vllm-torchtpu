@@ -568,6 +568,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         Only a layout with one offloaded KV cache group is aligned; with more
         (attention plus Mamba, say) the blocks keep allocation order.
         """
+        if not self._host_store.host_order_dma:
+            return  # host blocks may come for `max_inflight_load_runs` only
         req_status = self._req_status.get(request.request_id)
         if req_status is None or len(req_status.transfer_jobs) != 1:
             return

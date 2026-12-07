@@ -139,6 +139,35 @@ def test_prepare_load_reports_host_blocks_only_when_on(on):
     assert spec.host_block_ids == ([13, 12, 11, 10] if on else None)
 
 
+def test_load_run_bound_gets_host_blocks_without_host_order():
+    """`max_inflight_load_runs` alone: `prepare_load` reports the host blocks
+    so `_run_starts` sees host gaps, but the load keeps its key order and the
+    scheduler leaves the device blocks alone."""
+    store = FakeKVCacheStore()
+    m = make_manager(store, max_inflight_load_runs=4, max_inflight_load_sub_blocks=64)
+    key = _key(1)
+    _seed_host(store, key, [13, 12, 11, 10])
+    spec = m.prepare_load([key], SimpleNamespace(req_id="r"))
+    assert spec.host_block_ids == [13, 12, 11, 10]
+    m.submit_load_job(1, [key], [5], "r", host_block_ids=spec.host_block_ids)
+    (load,) = [c for c in store.calls if c.name == "load"]
+    assert load.args[0] == sub_hashes(key)
+    s = _bare_scheduler()
+    s._host_store = HostStoreTuning(max_inflight_load_mib=8, max_inflight_load_runs=4)
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    fresh = pool.get_new_blocks(2)
+    src = RaidenLoadStoreSpec([_key(0), _key(1)], host_block_ids=[30, 10])
+    dst = SimpleNamespace(
+        block_ids=np.array([b.block_id for b in fresh]), block_indices=[0]
+    )
+    s._req_status = {"r": SimpleNamespace(transfer_jobs={7})}
+    s._current_batch_load_jobs = {7: SimpleNamespace(src_spec=src, dst_spec=dst)}
+    s._align_load_blocks_to_host_order(
+        SimpleNamespace(request_id="r"), SimpleNamespace(blocks=(list(fresh),))
+    )
+    assert dst.block_ids.tolist() == [1, 2]
+
+
 def test_local_load_runs_in_host_block_order():
     store = FakeKVCacheStore()
     m = make_manager(store, host_order_dma=True)
@@ -195,6 +224,7 @@ def _bare_scheduler():
         offload_prompt_only=False,
         supports_partial_tail=False,
     )
+    s._host_store = HostStoreTuning(host_order_dma=True)
     return s
 
 
@@ -286,6 +316,7 @@ def test_update_state_after_alloc_aligns_a_load_past_an_hbm_hit(on):
     store = FakeKVCacheStore()
     manager = make_manager(store, host_order_dma=on)
     sched = _make_real_scheduler(manager, block_size=16)
+    sched._host_store = HostStoreTuning(host_order_dma=on)
     req = _make_hashed_request("req", 4 * 16 + 1, 16)
     sched.on_new_request(req)
     for i in (1, 2, 3):

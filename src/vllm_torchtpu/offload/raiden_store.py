@@ -180,10 +180,10 @@ class HostStoreTuning:
       (`_launch_queued_stores`).
     - max_inflight_load_runs: Raiden copies (runs of host- and
       HBM-consecutive sub-blocks) local loads may have in flight at once
-      (0: no bound); applies only with max_inflight_load_mib on. Host blocks
-      are known only with host_order_dma on and no staging rows; otherwise a
-      run is counted on the HBM side alone, so a run backed by scattered
-      host blocks counts as one copy.
+      (0: no bound); applies only with max_inflight_load_mib on.
+      `prepare_load` reports the host blocks for it (also with
+      host_order_dma off) and staged parts carry them, so a run is
+      consecutive on both the host and the HBM (or staging-row) side.
     """
 
     host_order_dma: bool = False
@@ -472,9 +472,10 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
     `key_sources` has, for each key of a pinned load, the tier that the load
     reads each of its sub-blocks from.
 
-    `host_block_ids` (loads, with `HostStoreTuning.host_order_dma`): the host
-    block of each sub-hash of `keys` (expanded, in order), -1 for one not in
-    the local host pool; None if unknown.
+    `host_block_ids` (loads, with `HostStoreTuning.host_order_dma` or
+    `max_inflight_load_runs`): the host block of each sub-hash of `keys`
+    (expanded, in order), -1 for one not in the local host pool; None if
+    unknown.
     """
 
     def __init__(
@@ -694,9 +695,10 @@ class RaidenOffloadingManager(OffloadingManager):
     (`poll_finished_jobs`).
     """
 
-    # `HostStoreTuning.host_order_dma`. Class-level so instances built without
-    # __init__ (tests) work.
+    # `HostStoreTuning.host_order_dma` and `max_inflight_load_runs`.
+    # Class-level so instances built without __init__ (tests) work.
     _host_order_dma: bool = False
+    _max_inflight_load_runs: int = 0
 
     # Request id -> the only keys `prepare_store` offers for that request,
     # while `only_store_keys` is active (write-back per block).
@@ -1166,6 +1168,9 @@ class RaidenOffloadingManager(OffloadingManager):
         remote_slices: dict[bytes, object] = {}
         local_hashes: list[bytes] = []
         host_block_of: dict[bytes, int] = {}
+        # Host blocks order the load (`host_order_dma`) and bound its copies
+        # (`max_inflight_load_runs`, `_run_starts`).
+        report_host_blocks = self._host_order_dma or self._max_inflight_load_runs > 0
         idx = 0
         while idx < len(sub_hashes):
             matched = self._store.lookup(sub_hashes[idx:])
@@ -1178,7 +1183,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 len(matched),
             )
             local_hashes.extend(sub_hash for sub_hash, _ in matched[:local_run])
-            if self._host_order_dma:
+            if report_host_blocks:
                 host_block_of.update(
                     (sub_hash, block.host_block_id)
                     for sub_hash, block in matched[:local_run]
@@ -1228,7 +1233,7 @@ class RaidenOffloadingManager(OffloadingManager):
             key_sources=self._key_sources(keys, sub_hashes, remote_slices),
             host_block_ids=(
                 [host_block_of.get(sub_hash, -1) for sub_hash in sub_hashes]
-                if self._host_order_dma
+                if report_host_blocks
                 else None
             ),
         )
@@ -1727,7 +1732,7 @@ class RaidenOffloadingManager(OffloadingManager):
             # matching a polled failure.
             self._finalize(admission)
 
-        if host_block_ids and local_hashes:
+        if self._host_order_dma and host_block_ids and local_hashes:
             local_hashes, dst_device_ids_for_local, local_host_ids = _dma_order(
                 local_hashes, dst_device_ids_for_local, local_host_ids
             )
