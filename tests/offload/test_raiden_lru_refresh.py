@@ -212,6 +212,7 @@ def test_spec_hands_lru_refresh_on_store_to_the_manager(value, on_store):
 
     vllm_config = MagicMock()
     vllm_config.model_config.is_hybrid = False
+    vllm_config.additional_config = {}
     kv_cache_config = MagicMock()
     kv_cache_config.kv_cache_groups = []
     config = MagicMock()
