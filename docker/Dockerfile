@@ -136,7 +136,9 @@ RUN apt-get update && apt-get install -y curl git build-essential cmake ninja-bu
 
 # tcmalloc for every derived image. Set after the install above, so that
 # intermediate steps do not fail preloading a library that is not there yet.
-ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
+# Use the bare soname so the dynamic linker resolves it from the architecture's
+# multiarch lib directory on both x86_64 and aarch64.
+ENV LD_PRELOAD=libtcmalloc.so.4
 
 # The interpreter lives in /usr/local, so Debian's usual /usr/bin/python3 does
 # not exist. Nothing in this repo needs it, but third-party tooling run inside
