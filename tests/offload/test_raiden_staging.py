@@ -773,6 +773,47 @@ class TestStagedStores(unittest.TestCase):
         self.assertEqual(out.finished_store_job_ids, [5])
         self.assertEqual(staged.rows.num_free, 2)
 
+    def test_rescue_flush_cancels_queued_parts_of_a_preempted_job(self):
+        """A preempted request's blocks are free for any later step, so its
+        queued parts are cancelled even with no block fresh this step; a
+        part packed earlier keeps its save."""
+        for split in (False, True):
+            store = FakeKVCacheStore()
+            manager = make_manager(store, device_block_size_factor=1, num_blocks=64)
+            staged = rs.StagedTransferScheduler(manager, 4, 2, rescue_split=split)
+            keys = [_key(i) for i in range(4)]  # parts of 2
+            manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+            staged.add_store_job(5, keys[:2], [40, 41])
+            out = _step(staged)
+            ((packed, _),) = out.packs.items()
+            staged.rows.take(2)  # loads hold the other rows
+            staged.add_store_job(6, keys[2:], [42, 43])
+            out = rs.StagedStepOutput()
+            staged.flush({5, 6}, out, reallocated=set(), preempted={5, 6})
+            self.assertEqual(out.urgent_packs, {})
+            self.assertEqual(out.finished_store_job_ids, [6])
+            for k in keys[2:]:
+                self.assertNotIn(k, manager._inflight_store_keys)
+            self.assertEqual(staged.stats["store_rescued_packed_parts"], 1)
+            self.assertEqual(staged.stats["store_kept_queued_parts"], 0)
+            # The packed part of job 5 still saves and finishes its job.
+            staged.on_fenced({packed: 2})
+            (save,) = store.calls_named("save")
+            store.complete_save(save.args[0])
+            out = _step(staged)
+            self.assertEqual(out.finished_store_job_ids, [5])
+
+    def test_rescue_flush_keeps_queued_parts_of_other_jobs_on_preemption(self):
+        store, manager, staged = _staged(rows=4)
+        keys = [_key(i) for i in range(2)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        staged.rows.take(4)
+        staged.add_store_job(5, keys, [40, 41])
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated=set(), preempted={9})
+        self.assertEqual(staged.stats["store_kept_queued_parts"], 1)
+        self.assertEqual(out.finished_store_job_ids, [])
+
     def test_flush_without_rescue_still_cancels_whole_job(self):
         store, manager, staged = _staged(rows=4)
         keys = [_key(i) for i in range(4)]

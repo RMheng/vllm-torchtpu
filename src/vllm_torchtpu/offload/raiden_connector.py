@@ -434,6 +434,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # staged_rescue): start over for the next step.
         fresh.clear()
 
+    def _preempted_job_ids(self, scheduler_output: SchedulerOutput) -> set[int]:
+        """Transfer jobs of the requests this step preempts; vLLM flushes
+        them and drops the requests' transfer state."""
+        return {
+            job_id
+            for req_id in scheduler_output.preempted_req_ids or ()
+            if (req_status := self._req_status.get(req_id)) is not None
+            for job_id in req_status.transfer_jobs
+        }
+
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
         (job_id,) = self._req_status[req_id].transfer_jobs
@@ -490,6 +500,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if self._staged_rescue and self._fresh_block_ids is not None
             else None
         )
+        # Jobs of requests preempted this step: the staged flush cancels
+        # their queued parts (`StagedTransferScheduler.flush`).
+        preempted = (
+            self._preempted_job_ids(scheduler_output)
+            if reallocated is not None
+            else frozenset()
+        )
         write_back = self._write_back
         urgent_reqs: Set[str] = frozenset()
         if write_back is None:
@@ -503,7 +520,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(meta, OffloadingConnectorMetadata)
         if self._staged is not None:
             return self._build_staged_meta(
-                meta, self._staged, urgent_reqs, reallocated=reallocated
+                meta,
+                self._staged,
+                urgent_reqs,
+                reallocated=reallocated,
+                preempted=preempted,
             )
 
         manager = self._raiden_manager
@@ -725,6 +746,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         staged: StagedTransferScheduler,
         urgent_reqs: Set[str] = frozenset(),
         reallocated: set[int] | None = None,
+        preempted: Set[int] = frozenset(),
     ) -> RaidenOffloadingConnectorMetadata:
         """`build_connector_meta` with staging rows between HBM and Raiden.
 
@@ -742,7 +764,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         `reallocated` (`staged_rescue`): this step's fresh blocks; the flush
         then cancels only parts that lose data (`StagedTransferScheduler.flush`),
         so a late store that does not fit the free rows as a whole still packs
-        the parts that do.
+        the parts that do. `preempted`: jobs of requests preempted this step,
+        whose queued parts the flush cancels.
         """
         out = StagedStepOutput()
         for job_id, job in meta.store_jobs.items():
@@ -769,7 +792,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 pinned=src_spec.pinned,
                 host_block_ids=src_spec.host_block_ids,
             )
-        staged.flush(set(meta.jobs_to_flush or ()), out, reallocated=reallocated)
+        staged.flush(
+            set(meta.jobs_to_flush or ()),
+            out,
+            reallocated=reallocated,
+            preempted=preempted,
+        )
         staged.step(out)
         return RaidenOffloadingConnectorMetadata(
             load_jobs={},  # pyrefly: ignore[unexpected-keyword]

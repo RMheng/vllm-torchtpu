@@ -405,11 +405,13 @@ def _staged_late_step(
     store_blocks=(6,),
     rescue_split=False,
     base_updates=False,
+    preempted=False,
 ):
     """One staged step with write-back's late store. `base_updates`: the
     stand-in base build first runs the connector's real `_update_req_states`
     (on the real base), which clears the fresh-block watch, as the real base
-    `build_connector_meta` does before it builds the jobs."""
+    `build_connector_meta` does before it builds the jobs. `preempted`: the
+    step preempts a request whose transfer job is the store."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         OffloadingConnectorMetadata,
     )
@@ -450,8 +452,12 @@ def _staged_late_step(
             assert self._fresh_block_ids == set()
         return meta
 
+    output = _output()
+    if preempted:
+        output.preempted_req_ids = {"p"}
+        s._req_status["p"] = SimpleNamespace(transfer_jobs={7})
     with patch.object(OffloadingConnectorScheduler, "build_connector_meta", base_build):
-        res = s.build_connector_meta(_output())
+        res = s.build_connector_meta(output)
     return s, mgr, keys, res
 
 
@@ -527,6 +533,24 @@ def test_staged_rescue_split_packs_only_the_reallocated_block():
     )
     assert res.staging_urgent_packs == {}
     mgr.on_store_job_cancelled.assert_called_once_with([keys[1], keys[2]])
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_staged_rescue_cancels_the_queued_parts_of_a_preempted_request(split):
+    """A preempted request's store: the queued part whose block is not fresh
+    this step is cancelled too, as is the fresh one that found no rows."""
+    s, mgr, keys, res = _staged_late_step(
+        num_rows=2,
+        taken=2,
+        rescue=True,
+        store_blocks=(6, 7),
+        rescue_split=split,
+        preempted=True,
+    )
+    assert res.staging_urgent_packs == {}
+    cancelled = [c.args[0] for c in mgr.on_store_job_cancelled.call_args_list]
+    assert sorted(cancelled) == [[keys[1]], [keys[2]]]
+    assert s._staged.stats["store_kept_queued_parts"] == 0
 
 
 @pytest.mark.usefixtures("_block_pool_watch")

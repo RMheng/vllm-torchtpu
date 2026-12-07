@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -627,6 +627,7 @@ class StagedTransferScheduler:
         job_ids: set[int],
         out: StagedStepOutput,
         reallocated: set[int] | None = None,
+        preempted: Set[int] = frozenset(),
     ) -> None:
         """Source blocks of these store jobs are about to be reused.
 
@@ -649,6 +650,13 @@ class StagedTransferScheduler:
           only without free rows is it cancelled;
         - a packed part is kept: its pack was enqueued in an earlier step,
           before this step's forward, so its rows already hold the data.
+
+        `preempted` (with `reallocated`): jobs of requests preempted this
+        step. Their queued parts are cancelled whatever this step's fresh
+        blocks: vLLM drops the request's transfer state and frees its blocks,
+        so any later step can hand them to another request, and a pack then
+        would store that request's KV under these keys. Their packed parts
+        are kept as above.
         """
         for job_id in job_ids:
             job = self._jobs.get(job_id)
@@ -658,7 +666,9 @@ class StagedTransferScheduler:
                 part = self._parts[part_id]
                 if part.urgent:
                     continue
-                if reallocated is not None and self._rescue(part, reallocated, out):
+                if reallocated is not None and self._rescue(
+                    part, reallocated, out, preempted=job_id in preempted
+                ):
                     continue
                 if part.state == "queued":
                     self._store_queue.remove(part_id)
@@ -678,13 +688,18 @@ class StagedTransferScheduler:
             self._maybe_finish(job, out)
 
     def _rescue(
-        self, part: _Part, reallocated: set[int], out: StagedStepOutput
+        self,
+        part: _Part,
+        reallocated: set[int],
+        out: StagedStepOutput,
+        *,
+        preempted: bool = False,
     ) -> bool:
         """`staged_rescue`: True if `part` survives this flush."""
         if part.state == "fencing":
             self.stats["store_rescued_packed_parts"] += 1
             return True
-        if part.state != "queued":
+        if part.state != "queued" or preempted:
             return False
         if reallocated.isdisjoint(part.device_block_ids):
             self.stats["store_kept_queued_parts"] += 1
