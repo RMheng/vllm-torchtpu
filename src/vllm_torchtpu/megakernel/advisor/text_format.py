@@ -392,6 +392,11 @@ def format_advisor_summary(
             if advisor_report.measurements_source
             else ()
         ),
+        *(
+            ("WARNING: Config has no quantization_config block; using default dtype.",)
+            if "unquantized_default_dtype" in advisor_report.flags
+            else ()
+        ),
         _format_hbm_status_line(advisor_report),
         f"Rationale: {advisor_report.rationale}",
         (

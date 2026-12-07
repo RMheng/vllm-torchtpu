@@ -30,6 +30,11 @@ if TYPE_CHECKING:
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import (
+    find_regime_by_label_prefix,
+    load_hf_snapshot,
+    load_hf_snapshot_config,
+)
 from tests.megakernel.test_advisor_bounds import iter_case_grid
 from tests.megakernel.test_advisor_serving_sanity import (
     MAX_SHOWN_VIOLATIONS,
@@ -38,10 +43,6 @@ from tests.megakernel.test_advisor_serving_sanity import (
     _apply_moe_setting,
     _check_scope_envelope_invariants,
     _check_verdict_and_core_invariants,
-)
-from tests.megakernel.test_advisor_specs import (
-    HF_CONFIG_DIR,
-    load_qwen35_snapshot_config,
 )
 from vllm_torchtpu import megakernel as mk
 from vllm_torchtpu.megakernel import advisor
@@ -56,8 +57,11 @@ from vllm_torchtpu.megakernel.advisor import (
 )
 from vllm_torchtpu.megakernel.advisor.chips import resolve_chip_spec
 from vllm_torchtpu.megakernel.advisor.regimes import (
+    _build_disagg_handoff,
     _build_reference_workloads,
-    _compute_disagg_handoff,
+    _EvalTarget,
+    _evaluate_parallelism_candidate,
+    _select_layouts_for_target,
     _with_preset_prefill,
 )
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
@@ -308,7 +312,9 @@ def test_cli_parameterized_validation_errors(
 ) -> None:
     """Verify parameterized CLI validation boundaries raise `MegakernelConfigError`."""
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(load_qwen35_snapshot_config()), encoding="utf-8")
+    config_file.write_text(
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
+    )
     with pytest.raises(MegakernelConfigError, match=expected_match):
         advisor.main(["--config", str(config_file), *extra_args])
 
@@ -510,7 +516,9 @@ def test_cli_json_and_plain_text_outputs(
 ) -> None:
     """Verify CLI plain-text, JSON output, `--state-dtype`, and missing paths."""
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(load_qwen35_snapshot_config()), encoding="utf-8")
+    config_file.write_text(
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
+    )
     base_args = [
         "--config",
         str(config_file),
@@ -1049,10 +1057,9 @@ def test_glm52_regime_sweep_and_disagg_indexer_wire_bytes() -> None:
     assert sweep.disagg_handoff.kv_wire_mb == pytest.approx(
         expected_kv_wire_mb, abs=0.01
     )
-    doubled = _compute_disagg_handoff(
+    doubled = _build_disagg_handoff(
         glm_profile,
         resolve_chip_spec("tpu7x"),
-        advisor.DEPLOYMENT_PRESETS["glm-5.2"],
         None,
         isl=2 * sweep.disagg_handoff.isl,
     )
@@ -1066,6 +1073,89 @@ def test_glm52_regime_sweep_and_disagg_indexer_wire_bytes() -> None:
         in table_text
     )
     assert KERNEL_NAME_DENYLIST.search(table_text) is None
+
+
+@pytest.mark.parametrize("preset_slug", sorted(models.MODEL_PRESETS))
+def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
+    preset_slug: str,
+) -> None:
+    """Verify P/D handoff wire payload matches geometry-derived KV, DSA, and state."""
+    profile = advisor.resolve_model_profile(preset_slug)
+    isl = constants.DEFAULT_PREFILL_ISL
+    kv_dtype = constants.canonical_kv_dtype(profile.kv_dtype)
+    kv_elem_bytes = constants.DTYPE_BYTES[kv_dtype]
+    if profile.kv_lora_rank > 0:
+        kv_bytes_per_token = (
+            (profile.kv_lora_rank + profile.qk_rope_head_dim)
+            * kv_elem_bytes
+            * profile.kv_compress_factor
+        )
+    else:
+        kv_bytes_per_token = (
+            2.0
+            * profile.num_kv_heads
+            * profile.head_dim
+            * kv_elem_bytes
+            * profile.kv_compress_factor
+        )
+    expected_kv_wire = profile.num_attention_layers * isl * kv_bytes_per_token
+    if profile.num_indexer_layers > 0 and profile.index_topk > 0:
+        raw_indexer_bytes = profile.index_head_dim + math.ceil(
+            profile.index_head_dim / constants.INDEXER_SCALE_BLOCK_SIZE
+        )
+        aligned_indexer_bytes = (
+            (raw_indexer_bytes + constants.WORD_ALIGN_BYTES - 1)
+            // constants.WORD_ALIGN_BYTES
+        ) * constants.WORD_ALIGN_BYTES
+        expected_kv_wire += profile.num_indexer_layers * isl * aligned_indexer_bytes
+
+    state_elem_bytes = constants.DTYPE_BYTES[profile.state_dtype.lower()]
+    z_dim = profile.linear_value_heads * profile.linear_value_dim
+    qkv_linear = 2 * profile.linear_key_heads * profile.linear_key_dim + z_dim
+    expected_state_wire = (
+        profile.num_linear_layers
+        * (z_dim * profile.linear_key_dim + qkv_linear * profile.linear_conv_kernel)
+        * state_elem_bytes
+    )
+
+    sweep = advisor.advise_regimes(profile, "tpu7x")
+    handoff = sweep.disagg_handoff
+    assert handoff is not None
+    assert handoff.isl == isl
+    # DisaggHandoffSpec wire fields round to 2 decimal places in MB (1e6 bytes).
+    handoff_mb_decimals = 2
+    handoff_mb_half_unit = 0.5 * 10.0 ** (-handoff_mb_decimals)
+    bytes_per_mb = 1_000_000.0
+    assert handoff.kv_wire_mb == pytest.approx(
+        expected_kv_wire / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert handoff.state_wire_mb == pytest.approx(
+        expected_state_wire / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert handoff.total_wire_mb == pytest.approx(
+        (expected_kv_wire + expected_state_wire) / bytes_per_mb,
+        abs=handoff_mb_half_unit,
+    )
+    table_text = advisor.format_regime_table(sweep)
+    assert (
+        f"KV={handoff.kv_wire_mb:.2f} MB + state={handoff.state_wire_mb:.2f} MB"
+        in table_text
+    )
+
+    scaled_handoff = _build_disagg_handoff(
+        profile, resolve_chip_spec("tpu7x"), None, isl=2 * isl
+    )
+    assert scaled_handoff.isl == 2 * isl
+    assert scaled_handoff.kv_wire_mb == pytest.approx(
+        (2.0 * expected_kv_wire) / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert scaled_handoff.state_wire_mb == pytest.approx(
+        expected_state_wire / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert scaled_handoff.total_wire_mb == pytest.approx(
+        (2.0 * expected_kv_wire + expected_state_wire) / bytes_per_mb,
+        abs=handoff_mb_half_unit,
+    )
 
 
 def _assert_capped_crossover(
@@ -1263,9 +1353,7 @@ def test_cli_prints_evidence_blockers_and_inputs(
     tmp_path: Path,
 ) -> None:
     """Verify summary prints physics winner, Core Readiness, Evidence, and blockers."""
-    glm_snapshot = json.loads(
-        (HF_CONFIG_DIR / "glm-5.2.json").read_text(encoding="utf-8")
-    )
+    glm_snapshot = load_hf_snapshot("glm-5.2")
     config_path = tmp_path / "glm_5_2_config.json"
     config_path.write_text(json.dumps(glm_snapshot["config"]), encoding="utf-8")
     exit_code = advisor.main(["--model", str(config_path), "--tp", "16", "--explain"])
@@ -1714,7 +1802,7 @@ def test_cli_accepts_model_dir_and_hbm_utilization_cap(
     model_dir = tmp_path / "qwen_local_dir"
     model_dir.mkdir(parents=True, exist_ok=True)
     (model_dir / "config.json").write_text(
-        json.dumps(load_qwen35_snapshot_config()), encoding="utf-8"
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
     )
     cap_fraction = 0.85
     exit_code = advisor.main(
@@ -1988,9 +2076,7 @@ def test_cli_rejects_empty_and_directory_values(
 ) -> None:
     """Reject empty, whitespace, and directory values on CLI path and name flags."""
     monkeypatch.chdir(tmp_path)
-    qwen_snapshot = json.loads(
-        (HF_CONFIG_DIR / "qwen3.5-397b.json").read_text(encoding="utf-8")
-    )
+    qwen_snapshot = load_hf_snapshot("qwen3.5-397b")
     (tmp_path / "config.json").write_text(
         json.dumps(qwen_snapshot["config"]), encoding="utf-8"
     )
@@ -2413,8 +2499,13 @@ def test_sweep_regime_grid_cross_field_invariants(
         tag = f"{preset_slug} | {entry.label}"
         if moe_setting == "unpinned":
             _check_regime_entry_against_per_op(entry, tag, violations)
-        rebuilt = _rebuild_sweep_workload(entry.workload)
+        rebuilt = specs.workload_spec_from_mapping(entry.workload)
+        if moe_setting == "unpinned":
+            # Reset serialized pinning so unpinned sweep re-evaluates MoE mode search.
+            rebuilt = dataclasses.replace(rebuilt, moe_mode_explicit=False)
         workload = _apply_moe_setting(rebuilt, moe_setting)
+        if moe_setting == "unpinned":
+            assert not workload.moe_mode_explicit
         report = advisor.advise(profile, workload, "tpu7x")
         _check_scope_envelope_invariants(report, tag, violations)
         _check_verdict_and_core_invariants(report, tag, violations)
@@ -3493,24 +3584,21 @@ def _recommended_scope_step_bound_us(payload: Mapping[str, object]) -> float:
 @pytest.mark.parametrize(
     (
         "cli_args",
-        "expected_layout",
-        "expected_source",
+        "expected_layout_and_source",
         "preset_ref",
         "derived_ep_marker",
     ),
     [
         pytest.param(
             ["--model", "kimi-k3", "--chip", "tpu7x"],
-            "TP32 x EP32",
-            "auto-recommended",
+            ("TP32 x EP32", "auto-recommended"),
             ("kimi-k3", "decode"),
             "Derived EP: ep=32 (--ep omitted)",
             id="kimi-k3-auto",
         ),
         pytest.param(
             ["--model", "kimi-k3", "--chip", "tpu7x", "--tp", "32"],
-            "TP32 x EP32",
-            "user-specified, EP derived",
+            ("TP32 x EP32", "user-specified, EP derived"),
             None,
             "Derived EP: ep=32 (--ep omitted)",
             id="kimi-k3-derived-ep",
@@ -3528,8 +3616,7 @@ def _recommended_scope_step_bound_us(payload: Mapping[str, object]) -> float:
                 "--dcp",
                 "8",
             ],
-            "TP16 x DCP8",
-            "user-specified",
+            ("TP16 x DCP8", "user-specified"),
             None,
             None,
             id="glm-5.2-explicit",
@@ -3539,12 +3626,12 @@ def _recommended_scope_step_bound_us(payload: Mapping[str, object]) -> float:
 def test_cli_single_run_prints_and_serializes_layout(
     capsys: pytest.CaptureFixture[str],
     cli_args: list[str],
-    expected_layout: str,
-    expected_source: str,
+    expected_layout_and_source: tuple[str, str],
     preset_ref: tuple[str, advisor.Phase] | None,
     derived_ep_marker: str | None,
 ) -> None:
     """Verify single-run text prints `Layout:` under `Model:` and JSON matches."""
+    expected_layout, expected_source = expected_layout_and_source
     assert advisor.main(cli_args) == 0
     text_out = capsys.readouterr().out
     lines = text_out.splitlines()
@@ -3869,7 +3956,7 @@ def test_tailoring_guide_rule2_avoids_single_pass_claim_when_ceilings_match(
 ) -> None:
     """Verify Rule 2 states multi-pass tiling when single_layer matches ref ceiling."""
     sweep = advisor.advise_regimes(model_slug, "tpu7x")
-    ref_entry = sweep.regimes[constants.DECODE_MED_REF_INDEX]
+    ref_entry = find_regime_by_label_prefix(sweep)
     single_layer_scope = next(
         scope_dict
         for scope_dict in ref_entry.scopes
@@ -3900,7 +3987,7 @@ def test_tailoring_guide_rule2_scopes_bounded_single_pass_with_headroom() -> Non
             base_workload=advisor.WorkloadSpec(vmem_fit_headroom=True)
         ),
     )
-    ref_entry = sweep.regimes[constants.DECODE_MED_REF_INDEX]
+    ref_entry = find_regime_by_label_prefix(sweep)
     single_layer_scope = next(
         scope_dict
         for scope_dict in ref_entry.scopes
@@ -4025,34 +4112,20 @@ def test_sweep_header_keeps_min_static_when_regimes_empty() -> None:
 
 
 @pytest.mark.parametrize(
-    (
-        "model_slug",
-        "workload",
-        "measurements",
-        "expected_max_tokens",
-        "expected_static_mib",
-        "expected_min_static_mib",
-        "expected_adaptive",
-    ),
+    ("model_slug", "workload", "measurements", "expected"),
     [
         pytest.param(
             "qwen3.5-397b",
             advisor.WorkloadSpec(vmem_fit_headroom=True),
             None,
-            397,
-            41.0,
-            9.0,
-            True,
+            (397, 41.0, 9.0, True),
             id="qwen-headroom-adaptive",
         ),
         pytest.param(
             "glm-5.2",
             advisor.WorkloadSpec(vmem_budget_mib=12.0, vmem_fit_headroom=True),
             None,
-            20,
-            8.625,
-            8.625,
-            False,
+            (20, 8.625, 8.625, False),
             id="glm-tight-fit-headroom-fixed",
         ),
         pytest.param(
@@ -4066,10 +4139,7 @@ def test_sweep_header_keeps_min_static_when_regimes_empty() -> None:
                 )
             ),
             None,
-            363,
-            13.0,
-            13.0,
-            False,
+            (363, 13.0, 13.0, False),
             id="qwen-fixed-4x4-ring-plan",
         ),
         pytest.param(
@@ -4080,20 +4150,14 @@ def test_sweep_header_keeps_min_static_when_regimes_empty() -> None:
                 "source": {"kind": "xprof_xplane", "desc": "ring", "file": "ring.pb"},
                 "ring_plan": {"dense_slots": 4, "expert_slots": 4},
             },
-            363,
-            13.0,
-            13.0,
-            False,
+            (363, 13.0, 13.0, False),
             id="qwen-fixed-4x4-measurements-ring-plan",
         ),
         pytest.param(
             "qwen3.5-397b",
             advisor.WorkloadSpec(dma_buffers=3),
             None,
-            389,
-            42.0,
-            10.0,
-            True,
+            (389, 42.0, 10.0, True),
             id="qwen-dma-3-adaptive",
         ),
     ],
@@ -4102,12 +4166,15 @@ def test_sweep_header_and_rule1_use_exact_scope_min_static(
     model_slug: str,
     workload: advisor.WorkloadSpec,
     measurements: Mapping[str, object] | None,
-    expected_max_tokens: int,
-    expected_static_mib: float,
-    expected_min_static_mib: float,
-    expected_adaptive: bool,
+    expected: tuple[int, float, float, bool],
 ) -> None:
     """Verify header and Rule 1 reflect exact scope `min_static_vmem_bytes`."""
+    (
+        expected_max_tokens,
+        expected_static_mib,
+        expected_min_static_mib,
+        expected_adaptive,
+    ) = expected
     sweep = advisor.advise_regimes(
         model_slug,
         "tpu7x",
@@ -4179,7 +4246,7 @@ def test_vmem_min_static_mib_is_present_on_python_models_and_stripped_from_json(
 
     assert not _contains_key(report.to_dict(), "vmem_min_static_mib")
     assert not _contains_key(
-        sweep.regimes[constants.DECODE_MED_REF_INDEX].to_dict(),
+        find_regime_by_label_prefix(sweep).to_dict(),
         "vmem_min_static_mib",
     )
     assert not _contains_key(sweep.to_dict(), "vmem_min_static_mib")
@@ -4293,7 +4360,7 @@ def test_moe_tie_break_prefers_grouped_on_chip_at_high_batch_and_in_sweep() -> N
         "tpu7x",
         options=advisor.RegimeSweepOptions(tp=16, ep=16, dcp=8),
     )
-    glm_ref = glm_sweep_b16.regimes[constants.DECODE_MED_REF_INDEX]
+    glm_ref = find_regime_by_label_prefix(glm_sweep_b16)
     assert glm_ref.recommended_moe_mode == "grouped_on_chip"
     glm_direct_grouped = advisor.advise(
         glm_bf16,
@@ -4820,7 +4887,7 @@ def test_advise_regimes_isolates_host_head_by_phase_and_workload_by_batch() -> N
     decode_small = next(
         entry for entry in sweep.regimes if entry.label.startswith("Decode Small")
     )
-    decode_med = sweep.regimes[constants.DECODE_MED_REF_INDEX]
+    decode_med = find_regime_by_label_prefix(sweep)
     verify_small = next(
         entry for entry in sweep.regimes if entry.label.startswith("Spec Verify Small")
     )
@@ -4851,3 +4918,291 @@ def test_advise_regimes_isolates_host_head_by_phase_and_workload_by_batch() -> N
         assert "calibrated_host_head_us" not in other_phase.metrics
         assert other_phase.metrics["host_head_us"]["tag"] == "ASSUMED"
         assert other_phase.metrics["launch_gap_us"]["tag"] == "MEASURED"
+
+
+def test_dp8_sweep_deduplicates_duplicate_small_decode_regimes() -> None:
+    """Deduplicate identical post-snap regimes on dp=8 while keeping dp<8 at 12 rows."""
+    dp4_workloads = _build_reference_workloads(
+        specs.WorkloadSpec(dp=4, tp=4, ep=16), constants.DEFAULT_SPEC_TOKENS
+    )
+    assert len(dp4_workloads) == EXPECTED_DEFAULT_REGIMES
+
+    dp8_workloads = _build_reference_workloads(
+        specs.WorkloadSpec(dp=8, tp=2, ep=16), constants.DEFAULT_SPEC_TOKENS
+    )
+    expected_dp8_rows = EXPECTED_DEFAULT_REGIMES - 2
+    assert len(dp8_workloads) == expected_dp8_rows
+    dp8_decode_batches = [
+        (label, wl.batch)
+        for label, wl in dp8_workloads
+        if label.startswith(("Decode Small", "Decode Low"))
+    ]
+    assert dp8_decode_batches == [("Decode Small (B=8, T=1, 4K)", 8)]
+    dp8_verify_batches = [
+        (label, wl.batch)
+        for label, wl in dp8_workloads
+        if label.startswith(("Spec Verify Small", "Spec Verify Low"))
+    ]
+    assert dp8_verify_batches == [
+        (f"Spec Verify Small (B=8, K={constants.DEFAULT_SPEC_TOKENS})", 8)
+    ]
+
+    sweep = advisor.advise_regimes(
+        "qwen3.5-397b",
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            layout=models.ParallelLayout(tp=4, dp=8, ep=32)
+        ),
+    )
+    small_low_labels = [
+        entry.label
+        for entry in sweep.regimes
+        if entry.label.startswith(("Decode Small", "Decode Low"))
+    ]
+    assert small_low_labels == ["Decode Small (B=8, T=1, 4K)"]
+    verify_small_low_labels = [
+        entry.label
+        for entry in sweep.regimes
+        if entry.label.startswith(("Spec Verify Small", "Spec Verify Low"))
+    ]
+    assert len(verify_small_low_labels) == 1
+    assert verify_small_low_labels[0].startswith("Spec Verify Small (B=8, K=")
+
+
+def test_cli_kv_dtype_and_kv_page_size_flags_and_calibrate_rejection(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Verify `--kv-dtype` and `--kv-page-size` CLI options and calibrate rejection."""
+    base_args = [
+        "--model",
+        "qwen3.5-397b",
+        "--chip",
+        "tpu7x",
+        "--tp",
+        "8",
+        "--ep",
+        "8",
+        "--batch",
+        "64",
+        "--context",
+        "131072",
+        "--kv-dtype",
+        "turboquant_4bit_nc",
+    ]
+    assert cli.main([*base_args, "--kv-page-size", "16", "--json", "-"]) == 0
+    page16_payload = json.loads(capsys.readouterr().out)
+    assert "kv_or_state_dtype_not_in_core" in page16_payload["core_blockers"]
+
+    assert cli.main([*base_args, "--kv-page-size", "64", "--json", "-"]) == 0
+    page64_payload = json.loads(capsys.readouterr().out)
+    assert page16_payload["hbm_used_gb"] > page64_payload["hbm_used_gb"]
+
+    assert (
+        cli.main(
+            [
+                "--model",
+                "qwen3.5-397b",
+                "--chip",
+                "tpu7x",
+                "--tp",
+                "8",
+                "--ep",
+                "8",
+                "--kv-dtype",
+                "turboquant_4bit_nc",
+                "--kv-page-size",
+                "16",
+                "--regime-sweep",
+            ]
+        )
+        == 0
+    )
+    assert "kv=turboquant_4bit_nc" in capsys.readouterr().out
+
+    dummy_trace = tmp_path / "trace.json"
+    dummy_trace.write_text("{}", encoding="utf-8")
+    out_json = tmp_path / "meas.json"
+    with pytest.raises(SystemExit):
+        cli.main(
+            [
+                "calibrate",
+                "--trace",
+                str(dummy_trace),
+                "--out",
+                str(out_json),
+                "--kv-page-size",
+                "16",
+            ]
+        )
+    assert "--kv-page-size" in capsys.readouterr().err
+
+
+def test_recommend_parallelism_rejects_non_hbm_with_mesh_reason() -> None:
+    """Verify non-HBM mesh rejections report topology/sharding causes, not HBM OOM."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    for opts in (
+        advisor.ParallelismSearchOptions(dp=3),
+        advisor.ParallelismSearchOptions(tp=3),
+    ):
+        with pytest.raises(MegakernelConfigError) as exc_info:
+            advisor.recommend_parallelism(q35, "tpu7x", options=opts)
+        err_text = str(exc_info.value)
+        assert "fits in HBM" not in err_text
+        assert "slice_topology_unsupported" in err_text
+
+
+def test_oom_regime_entry_zero_splits_preserves_infeasible_scope_bound() -> None:
+    """Verify OOM regime entries report 0 splits while scopes keep infeasible bounds."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    tpu7x_chip = resolve_chip_spec("tpu7x")
+    low_vmem_wl = specs.WorkloadSpec(
+        phase="decode",
+        batch=1,
+        batch_explicit=True,
+        tp=8,
+        ep=8,
+        context=4096,
+        vmem_budget_mib=4.0,
+    )
+    cand = _evaluate_parallelism_candidate(q35, tpu7x_chip, low_vmem_wl)
+    assert cand is not None
+    _, meets_preferred = cand
+    assert meets_preferred is False
+
+    low_vmem_rep = advisor.advise(q35, low_vmem_wl, tpu7x_chip)
+    low_vmem_ws = next(s for s in low_vmem_rep.scopes if s.scope == "whole_step")
+    assert low_vmem_ws.feasible is False
+    assert low_vmem_ws.max_vmem_tokens == 0
+    assert low_vmem_ws.num_vmem_splits >= 1
+    assert low_vmem_ws.step_bound_us > 0.0
+
+    oom_sweep = advisor.advise_regimes(q35, "v6e")
+    oom_entries = [entry for entry in oom_sweep.regimes if not entry.hbm_fits]
+    assert oom_entries
+    assert all(entry.num_vmem_splits == 0 for entry in oom_entries)
+    first_oom = oom_entries[0]
+    first_oom_wl = specs.workload_spec_from_mapping(first_oom.workload)
+    oom_rep = advisor.advise(q35, first_oom_wl, "v6e")
+    oom_scope = next(s for s in oom_rep.scopes if s.scope == oom_rep.recommended_scope)
+    assert oom_scope.num_vmem_splits >= 1
+    assert oom_scope.step_bound_us == pytest.approx(first_oom.step_bound_us, abs=0.1)
+
+
+def _assert_cli_fail_closed_flags_and_sweep_stderr(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI fail-closed flags, kv-split auto-dcp sync, and preset stderr."""
+    q35_base = ["--model", "qwen3.5-397b", "--chip", "tpu7x"]
+    glm_base = ["--model", "glm-5.2", "--chip", "tpu7x"]
+    for bad_argv in (
+        [*q35_base, "--kv-page-size", "32"],
+        [*q35_base, "--phase", "prefill", "--dcp", "2"],
+        [*q35_base, "--phase", "mixed", "--max-rows-per-call", "16"],
+        [*glm_base, "--state-dtype", "bf16"],
+        [*glm_base, "--dcp", "4", "--kv-split", "8"],
+        [
+            *q35_base,
+            "--search-layer-groups",
+            "--phase",
+            "prefill",
+            "--spec-tokens",
+            "2",
+        ],
+    ):
+        with pytest.raises(MegakernelConfigError):
+            advisor.main(bad_argv)
+
+    rc = advisor.main([*glm_base, "--kv-split", "2"])
+    assert rc == 0
+    capsys.readouterr()
+
+    rc_sweep = advisor.main([*q35_base, "--regime-sweep", "--tp", "8", "--ep", "8"])
+    assert rc_sweep == 0
+    sweep_err = capsys.readouterr().err
+    assert "preset" not in sweep_err.lower()
+
+
+def test_regime_sweep_tailoring_warnings_and_cli_fail_closed_flags(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify OOM tailoring guide, eval_moe_mode parity, CLI guards, and warnings."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    oom_sweep = advisor.advise_regimes(
+        q35,
+        "v6e",
+        options=advisor.RegimeSweepOptions(
+            base_workload=specs.WorkloadSpec(tp=1, ep=1)
+        ),
+    )
+    assert oom_sweep.tailoring_guide
+    assert "WARNING:" in oom_sweep.tailoring_guide[0]
+    assert "HBM" in oom_sweep.tailoring_guide[0]
+    assert "T <" in oom_sweep.tailoring_guide[0]
+    assert "T >=" in oom_sweep.tailoring_guide[0]
+
+    rep = advisor.advise(
+        q35, specs.WorkloadSpec(phase="decode", tp=8, ep=8, batch=16), "tpu7x"
+    )
+    assert "eval_moe_mode" not in rep.to_dict()
+
+    default_warn_rep = dataclasses.replace(rep, flags=("unquantized_default_dtype",))
+    summary_txt = text_format.format_advisor_summary(default_warn_rep)
+    assert (
+        "WARNING: Config has no quantization_config block; using default dtype."
+        in summary_txt
+    )
+    _assert_cli_fail_closed_flags_and_sweep_stderr(capsys)
+
+
+def test_regime_effective_moe_mode_vmem_and_kv_page_size_forwarding() -> None:
+    """Verify effective MoE mode for VMEM and kv_page_size layout forwarding."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    wl_moe = specs.WorkloadSpec(
+        phase="decode",
+        tp=16,
+        dp=16,
+        ep=256,
+        moe_mode="grouped_on_chip",
+        moe_mode_explicit=True,
+    )
+    sweep = advisor.advise_regimes(
+        q35,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            base_workload=wl_moe,
+            tp=16,
+            dp=16,
+            ep=256,
+        ),
+    )
+    masked_vmem = vmem.compute_per_token_vmem_bytes(
+        q35, wl_moe, moe_mode_override="masked_on_chip"
+    )
+    assert sweep.per_token_vmem_bytes == masked_vmem["total_per_token_bytes"]
+    assert (
+        sweep.vmem_breakdown_bytes["moe_scratch_bytes"]
+        == (masked_vmem["moe_scratch_bytes"])
+    )
+
+    q35_tq = dataclasses.replace(q35, kv_dtype="turboquant_4bit_nc")
+    chip = resolve_chip_spec("tpu7x")
+    bad_page_base = specs.WorkloadSpec(batch=16, context=65536, kv_page_size=128)
+    auto_selected = _select_layouts_for_target(
+        _EvalTarget(q35_tq, chip),
+        bad_page_base,
+        advisor.ParallelismSearchOptions(kv_page_size=64),
+    )
+    assert auto_selected.decode.hbm_used_gb > 0.0
+    exp_selected = _select_layouts_for_target(
+        _EvalTarget(q35_tq, chip),
+        bad_page_base,
+        advisor.ParallelismSearchOptions(tp=8, ep=8, kv_page_size=64),
+    )
+    assert exp_selected.decode.hbm_used_gb > 0.0
+    with pytest.raises(MegakernelConfigError, match="kv_page_size"):
+        _select_layouts_for_target(
+            _EvalTarget(q35_tq, chip),
+            specs.WorkloadSpec(batch=16, context=65536, kv_page_size=64),
+            advisor.ParallelismSearchOptions(kv_page_size=128),
+        )

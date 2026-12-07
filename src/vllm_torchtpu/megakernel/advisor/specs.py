@@ -44,16 +44,19 @@ from .constants import (
     PUBLIC_MEASUREMENT_ALIASES,
     STRUCTURAL_LAYER_TAGS,
     SUPPORTED_ONCHIP_FAMILIES,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
     VALID_COLLECTIVE_PATHS,
     VALID_DMA_BUFFERS,
+    DcpSpan,
+    FusionScope,
     GainBasis,
+    HyperConnectionKind,
 )
 
 if TYPE_CHECKING:
     from .chips import ChipSpec
     from .models import ModelProfile, ParallelLayout
 
-FusionScope = Literal["per_op", "single_layer", "layer_group", "whole_step"]
 Phase = Literal["decode", "verify", "prefill", "mixed"]
 MoEMode = Literal["masked_on_chip", "grouped_on_chip", "grouped_in_hbm", "dense_mlp"]
 ProvenanceTag = Literal["DERIVED", "ASSUMED", "MEASURED"]
@@ -112,7 +115,7 @@ MEASUREMENTS_STEP_TIME_KEYS: frozenset[str] = frozenset({"p50", "p90", "n"})
 MEASUREMENTS_STEP_COVERAGE_KEYS: frozenset[str] = frozenset(
     {"fused_eligible_fraction", "basis", "n"}
 )
-MEASUREMENTS_RING_PLAN_KEYS: frozenset[str] = frozenset(
+ALLOWED_RING_PLAN_KEYS: frozenset[str] = frozenset(
     {
         "dense_slots",
         "expert_slots",
@@ -121,7 +124,6 @@ MEASUREMENTS_RING_PLAN_KEYS: frozenset[str] = frozenset(
         "compiler_spill_reserve_bytes",
     }
 )
-ALLOWED_RING_PLAN_KEYS: frozenset[str] = MEASUREMENTS_RING_PLAN_KEYS
 ALLOWED_EFFICIENCY_KEYS: frozenset[str] = frozenset(
     {"eta_hbm", "eta_dense", "eta_moe_grouped", "eta_ici"}
 )
@@ -147,11 +149,14 @@ __all__ = [
     "BucketScheduleEntry",
     "BucketScheduleReport",
     "CollectiveCall",
+    "DcpSpan",
     "DisaggHandoffSpec",
     "DispatchRegime",
     "EfficiencySpec",
     "FusionScope",
     "GainBasis",
+    "HyperConnectionKind",
+    "HyperConnectionSpec",
     "LayerGroupCandidate",
     "LayerGroupSearchReport",
     "MeasurementsData",
@@ -186,11 +191,13 @@ __all__ = [
     "opt_float_field",
     "opt_int_field",
     "opt_nullable_float_field",
+    "optional_mapping",
     "public_calibration_path",
     "reject_unknown_keys",
     "scalar_bool",
     "scalar_float",
     "scalar_int",
+    "scalar_str",
     "scope_ui_status",
     "workload_spec_from_mapping",
 ]
@@ -723,7 +730,9 @@ def _workload_dim_mismatches(
         reasons.append("dp")
     if measurements.source_pp != workload.pp:
         reasons.append("pp")
-    elif workload.pp > 1 and measurements.step_unit == "":
+    elif (workload.pp > 1 and measurements.step_unit == "") or (
+        workload.pp == 1 and measurements.step_unit == "per_stage"
+    ):
         reasons.append("step_unit")
     if _optional_axis_mismatches(
         measurements.source_pcp,
@@ -821,6 +830,24 @@ def measurements_for_workload(
         and (src_chip := scoped.source_chip.strip())
         and _normalize_chip_name(src_chip) != _normalize_chip_name(chip_name)
     ):
+        chip_dropped_fields = tuple(
+            field_name
+            for field_name, val in (
+                ("launch_gap_us", scoped.launch_gap_p50_us),
+                ("collectives", scoped.collective_calls or None),
+                ("dcn_bw_gbps", scoped.dcn_bw_gbps),
+                ("ring_plan", scoped.ring_plan),
+            )
+            if val is not None
+        )
+        chip_flags = scoped.workload_scope_flags
+        if chip_dropped_fields:
+            chip_flag = (
+                f"chip_measurements_dropped({','.join(chip_dropped_fields)};"
+                "mismatch=chip)"
+            )
+            if chip_flag not in chip_flags:
+                chip_flags = (*chip_flags, chip_flag)
         scoped = replace(
             scoped,
             source_chip="",
@@ -830,6 +857,7 @@ def measurements_for_workload(
             collective_calls=(),
             dcn_bw_gbps=None,
             ring_plan=None,
+            workload_scope_flags=chip_flags,
         )
     if (
         profile is not None
@@ -1178,6 +1206,47 @@ class EfficiencySpec:
 
 
 @dataclass(frozen=True)
+class HyperConnectionSpec:
+    """Multi-stream residual hyper-connection specification.
+
+    Covers low-rank projections (`lowrank`) and Sinkhorn
+    Manifold-Constrained Hyper-Connections (`mhc`).
+    """
+
+    kind: HyperConnectionKind
+    num_streams: int = 4
+    lowrank_dim: int = 0
+    sinkhorn_iters: int = 0
+    has_final_mixer: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate hyper-connection kind, stream count, and Sinkhorn parameters."""
+        allowed_kinds = get_args(HyperConnectionKind)
+        if type(self.kind) is not str or self.kind not in allowed_kinds:
+            msg = (
+                "HyperConnectionSpec.kind must be one of "
+                f"{list(allowed_kinds)}, got {self.kind!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_int(self.num_streams, "HyperConnectionSpec.num_streams", lo=1)
+        _checked_int(self.lowrank_dim, "HyperConnectionSpec.lowrank_dim", lo=0)
+        _checked_int(self.sinkhorn_iters, "HyperConnectionSpec.sinkhorn_iters", lo=0)
+        if self.kind == "lowrank" and self.lowrank_dim <= 0:
+            msg = (
+                "HyperConnectionSpec.lowrank_dim must be >= 1 for kind='lowrank', "
+                f"got {self.lowrank_dim}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        if self.kind == "mhc" and self.sinkhorn_iters <= 0:
+            msg = (
+                "HyperConnectionSpec.sinkhorn_iters must be >= 1 for kind='mhc', "
+                f"got {self.sinkhorn_iters}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        scalar_bool(self.has_final_mixer, "HyperConnectionSpec.has_final_mixer")
+
+
+@dataclass(frozen=True)
 class WorkloadSpec:
     """Serving request geometry, VMEM budget, and multi-buffering configuration."""
 
@@ -1224,6 +1293,7 @@ class WorkloadSpec:
     # True when the caller explicitly fixed moe_mode rather than leaving it unpinned.
     moe_mode_explicit: bool = False
     latent_proj_tp: int = 0
+    kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE
 
     def _validate_literals_and_bools(self) -> None:
         """Enforce exact string literals and strict boolean flags."""
@@ -1250,7 +1320,17 @@ class WorkloadSpec:
     def __post_init__(self) -> None:
         """Enforce single-field literal, bool, integer, and finite float invariants."""
         self._validate_literals_and_bools()
-        pos_ints = ("batch", "tp", "pp", "dp", "ep", "kv_split", "dcp", "pcp")
+        pos_ints = (
+            "batch",
+            "tp",
+            "pp",
+            "dp",
+            "ep",
+            "kv_split",
+            "dcp",
+            "pcp",
+            "kv_page_size",
+        )
         nonneg_ints = (
             "isl",
             "osl",
@@ -1303,6 +1383,7 @@ class WorkloadSpec:
         self,
         layout: ParallelLayout | ParallelismRecommendation,
         *,
+        align_batch: bool = False,
         override_layer_groups: bool = False,
     ) -> WorkloadSpec:
         """Return a copy carrying `layout` axes, groups, and reconciled `kv_split`."""
@@ -1322,6 +1403,11 @@ class WorkloadSpec:
                 kv_split = 1
         else:
             kv_split = self.kv_split
+        preserved_spec_tokens = (
+            self.spec_tokens or layout.spec_tokens
+            if self.phase in ("verify", "mixed")
+            else self.spec_tokens
+        )
         layer_groups = (
             layout.layer_groups
             if override_layer_groups
@@ -1329,6 +1415,10 @@ class WorkloadSpec:
         )
         return replace(
             self,
+            batch=(
+                align_batch_to_dp(self.batch, layout.dp) if align_batch else self.batch
+            ),
+            spec_tokens=preserved_spec_tokens,
             tp=layout.tp,
             ep=layout.ep,
             dp=layout.dp,
@@ -1461,6 +1551,7 @@ class AdvisorReport:
     step_floor_kind: StepFloorKind = "single"
     microbatches: int = 0
     measurements_source: str = field(default="", repr=False)
+    eval_moe_mode: str = field(default="", repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize `AdvisorReport` to a JSON-compatible dictionary.
@@ -1470,6 +1561,7 @@ class AdvisorReport:
         """
         payload = asdict(self)
         payload.pop("measurements_source", None)
+        payload.pop("eval_moe_mode", None)
         _strip_internal_scope_fields(payload)
         return payload
 
@@ -1561,6 +1653,7 @@ class ParallelismRecommendation:
     pcp: int = 1
     source: str = ""
     layer_groups: tuple[int, ...] = ()
+    spec_tokens: int = 0
 
     def label(self) -> str:
         """Return the layout as `TP8 x EP8 x DCP4`, omitting degree-1 axes."""
@@ -1920,4 +2013,5 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
         latent_proj_tp=opt_int_field(
             payload, "latent_proj_tp", defaults.latent_proj_tp
         ),
+        kv_page_size=opt_int_field(payload, "kv_page_size", defaults.kv_page_size),
     )

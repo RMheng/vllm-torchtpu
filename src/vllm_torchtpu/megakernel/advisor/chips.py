@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
@@ -30,12 +32,16 @@ from .constants import (
     DEFAULT_COLLECTIVE_LATENCY_US_BRACKET,
     DEFAULT_SOURCES_7X,
     DEFAULT_SOURCES_PUBLIC,
+    FP4_WEIGHT_DTYPES,
     FP8_DTYPES,
     FP32_TO_BF16_FLOPS_RATIO,
+    INT_QUANT_DTYPES,
     MEGACORE_CORES,
+    SUB_BYTE_EXPERT_DTYPES,
     TPU6E_TOPOLOGIES,
     TPU7X_TOPOLOGIES,
     USABLE_VMEM_RESERVE_BYTES,
+    VALID_ACT_DTYPES,
     UnsupportedChipError,
 )
 from .specs import public_calibration_path
@@ -56,8 +62,12 @@ if TYPE_CHECKING:
 
 BF16_FAMILY_DTYPES: frozenset[str] = frozenset({"bf16", "bfloat16", "fp16", "float16"})
 FP32_FAMILY_DTYPES: frozenset[str] = frozenset({"fp32", "float32"})
-FP4_FAMILY_DTYPES: frozenset[str] = frozenset({"nvfp4", "mxfp4", "fp4"})
-INT_QUANT_DTYPES: frozenset[str] = frozenset({"int8", "int4"})
+FP4_FAMILY_DTYPES: frozenset[str] = FP4_WEIGHT_DTYPES
+DTYPE_LONG_ALIASES: Mapping[str, str] = {
+    "bfloat16": "bf16",
+    "float16": "fp16",
+    "float32": "fp32",
+}
 ALL_PEAK_FLOP_DTYPES: frozenset[str] = (
     FP8_DTYPES
     | FP4_FAMILY_DTYPES
@@ -99,6 +109,10 @@ class ChipSpec:
     vector_loads_per_cycle: int = 0
     clock_hz: float = 0.0
 
+    def __post_init__(self) -> None:
+        """Validate positive finite hardware rates, capacities, counts, and latency."""
+        _validate_chip_spec(self)
+
     @property
     def vector_load_cap_bytes_per_s(self) -> float:
         """Derived maximum vector register load bandwidth in bytes per second."""
@@ -108,10 +122,12 @@ class ChipSpec:
 
     def peak_flops(self, dtype: str, act_dtype: str | None = None) -> float:
         """Return peak dense matrix FLOP/s for `dtype` and `act_dtype`."""
-        weight_dtype = dtype.strip().lower()
-        normalized_act_dtype = (act_dtype or "").strip().lower()
+        raw_weight_dtype = dtype.strip().lower()
+        weight_dtype = DTYPE_LONG_ALIASES.get(raw_weight_dtype, raw_weight_dtype)
+        raw_act_dtype = (act_dtype or "").strip().lower()
+        normalized_act_dtype = DTYPE_LONG_ALIASES.get(raw_act_dtype, raw_act_dtype)
         if weight_dtype not in ALL_PEAK_FLOP_DTYPES or (
-            normalized_act_dtype and normalized_act_dtype not in ALL_PEAK_FLOP_DTYPES
+            normalized_act_dtype and normalized_act_dtype not in VALID_ACT_DTYPES
         ):
             msg = (
                 f"Unsupported dtype={dtype!r} or act_dtype={act_dtype!r} for peak_flops"
@@ -147,6 +163,70 @@ class ChipSpec:
         raise UnsupportedChipError(msg)
 
 
+def _validate_chip_brackets(chip: ChipSpec) -> None:
+    """Validate ordered finite latency and DCN bandwidth prior brackets on `chip`."""
+    expected_len = 2
+    for field_name, bracket, strict_positive in (
+        ("collective_latency_us_bracket", chip.collective_latency_us_bracket, False),
+        ("dcn_bw_gbps_bracket", chip.dcn_bw_gbps_bracket, True),
+    ):
+        if (
+            not isinstance(bracket, Sequence)
+            or isinstance(bracket, (str, bytes, bytearray))
+            or len(bracket) != expected_len
+            or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) for v in bracket
+            )
+        ):
+            msg = f"ChipSpec.{field_name} must be 2 finite floats, got {bracket!r}"
+            raise errors.MegakernelConfigError(msg)
+        lo, hi = float(bracket[0]), float(bracket[1])
+        valid_lo = lo > 0.0 if strict_positive else lo >= 0.0
+        if not (math.isfinite(lo) and math.isfinite(hi) and valid_lo and lo <= hi):
+            msg = f"ChipSpec.{field_name} must be ordered bounds, got {bracket!r}"
+            raise errors.MegakernelConfigError(msg)
+
+
+def _validate_chip_spec(chip: ChipSpec) -> None:
+    """Validate hardware rates, capacities, counts, and latency bounds on `chip`."""
+    if not chip.name.strip():
+        msg = "ChipSpec requires non-empty name"
+        raise errors.MegakernelConfigError(msg)
+    for name, val, lo in (
+        ("cores_per_device", chip.cores_per_device, 1),
+        ("vmem_capacity_bytes", chip.vmem_capacity_bytes, 1),
+        ("vmem_usable_bytes", chip.vmem_usable_bytes, 1),
+        ("hbm_capacity_bytes", chip.hbm_capacity_bytes, 1),
+        ("min_slice_cores", chip.min_slice_cores, 1),
+        ("devices_per_chip", chip.devices_per_chip, 1),
+        ("vmem_fit_headroom_bytes", chip.vmem_fit_headroom_bytes, 0),
+        ("vector_register_bytes", chip.vector_register_bytes, 0),
+        ("vector_loads_per_cycle", chip.vector_loads_per_cycle, 0),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+            msg = f"ChipSpec requires {name} >= {lo}, got {val!r}"
+            raise errors.MegakernelConfigError(msg)
+    for name, val, strict_pos in (
+        ("hbm_bw_bytes_per_s", chip.hbm_bw_bytes_per_s, True),
+        ("bf16_flops_per_s", chip.bf16_flops_per_s, True),
+        ("fp8_flops_per_s", chip.fp8_flops_per_s, True),
+        ("int8_flops_per_s", chip.int8_flops_per_s, True),
+        ("ici_egress_bw_bytes_per_s", chip.ici_egress_bw_bytes_per_s, True),
+        ("ici_link_bw_bytes_per_s", chip.ici_link_bw_bytes_per_s, True),
+        ("dcn_bw_gbps", chip.dcn_bw_gbps, True),
+        ("vector_f32_ops_per_s", chip.vector_f32_ops_per_s, True),
+        ("collective_latency_s", chip.collective_latency_s, False),
+        ("clock_hz", chip.clock_hz, False),
+    ):
+        fval = float(val) if isinstance(val, (int, float)) else math.nan
+        ok = math.isfinite(fval) and (fval > 0.0 if strict_pos else fval >= 0.0)
+        if isinstance(val, bool) or not ok:
+            bound = "> 0" if strict_pos else ">= 0"
+            msg = f"ChipSpec requires finite {name} {bound}, got {val!r}"
+            raise errors.MegakernelConfigError(msg)
+    _validate_chip_brackets(chip)
+
+
 class _BuiltinExtras(TypedDict):
     """Static non-JAX hardware parameters passed straight into `ChipSpec`."""
 
@@ -174,7 +254,7 @@ JAX_ROW_TILE_DTYPES: Mapping[str, jnp.dtype] = {
     "int8": jnp.dtype(jnp.int8),
     "fp32": jnp.dtype(jnp.float32),
 }
-ASSUMED_FP4_DTYPES: tuple[str, ...] = ("int4", "mxfp4", "nvfp4", "fp4")
+ASSUMED_FP4_DTYPES: tuple[str, ...] = tuple(sorted(SUB_BYTE_EXPERT_DTYPES))
 
 BUILTIN_CHIP_PARAMS: Mapping[
     str, tuple[pltpu.ChipVersion, Mapping[str, str], _BuiltinExtras]
@@ -366,12 +446,6 @@ def resolve_chip_spec(
 ) -> ChipSpec:
     """Resolve hardware ceiling parameters from sourced built-in tables."""
     if type(chip) is ChipSpec:
-        if chip.vector_f32_ops_per_s <= 0.0:
-            msg = (
-                "Custom ChipSpec requires positive vector_f32_ops_per_s, "
-                f"got {chip.vector_f32_ops_per_s}"
-            )
-            raise errors.MegakernelConfigError(msg)
         base = chip
     else:
         raw = _detect_auto_chip(str(chip).strip().lower().removeprefix("tpu_"))

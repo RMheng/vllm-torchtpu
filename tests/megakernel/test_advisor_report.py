@@ -29,6 +29,7 @@ from xml.parsers import expat
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import find_regime_by_label_prefix
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import assets, cli, constants
 from vllm_torchtpu.megakernel.advisor import report as advisor_report_mod
@@ -2119,7 +2120,7 @@ def test_html_sweep_annotates_pp_rows_with_stage_and_e2e_pipeline() -> None:
         options=advisor.RegimeSweepOptions(tp=1, ep=1, pp=8),
     )
     pp_html = advisor.render_advisor_html(pp_sweep)
-    decode_med = pp_sweep.regimes[constants.DECODE_MED_REF_INDEX]
+    decode_med = find_regime_by_label_prefix(pp_sweep)
     e2e_floor = float(decode_med.metrics["step_floor_us"]["value"])
     assert e2e_floor > decode_med.step_bound_us
     assert f"<strong>1-stage {decode_med.step_bound_us:,.1f} .." in pp_html
