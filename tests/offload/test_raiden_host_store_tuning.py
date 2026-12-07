@@ -334,6 +334,7 @@ def test_spec_parses_the_keys_and_hands_them_to_the_manager():
 
     vllm_config = MagicMock()
     vllm_config.model_config.is_hybrid = False
+    vllm_config.additional_config = {}
     kv_cache_config = MagicMock()
     kv_cache_config.kv_cache_groups = []
     config = MagicMock()
