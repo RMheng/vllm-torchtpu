@@ -320,6 +320,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 staging_blocks,
                 self.config.num_workers,
                 row_bytes=row_bytes,
+                host_order=self._host_store.host_order_dma,
             )
             logger.info(
                 "TPURaidenOffloadingConnector: staged offload on (scheduler): "
@@ -529,7 +530,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ) -> None:
         super().update_state_after_alloc(request, blocks, num_external_tokens)
-        if num_external_tokens:
+        # With staging rows the copy lands in rows (`add_load_job` orders
+        # those), and the unpack writes the blocks, whatever their order.
+        if num_external_tokens and self._staged is None:
             self._align_load_blocks_to_host_order(request, blocks)
 
     def _align_load_blocks_to_host_order(
@@ -640,6 +643,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 dst_spec.block_ids.tolist(),
                 job.req_id,
                 pinned=src_spec.pinned,
+                host_block_ids=src_spec.host_block_ids,
             )
         staged.flush(set(meta.jobs_to_flush or ()), out)
         staged.step(out)

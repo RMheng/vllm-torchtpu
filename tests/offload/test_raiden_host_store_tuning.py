@@ -358,3 +358,60 @@ def test_spec_parses_the_keys_and_hands_them_to_the_manager():
         spec.get_manager()
     kwargs = manager_cls.call_args.kwargs
     assert kwargs["host_order_dma"] is True
+
+
+def test_staged_load_takes_rows_in_host_block_order():
+    """With staging rows a load lands in rows, not in its device blocks: its
+    keys go to the rows in host-block order and the rows in id order, so
+    host runs land in consecutive rows; the unpack still moves each key to
+    its own device block."""
+    from vllm_torchtpu.offload import raiden_staging as rs
+
+    store = FakeKVCacheStore()
+    m = make_manager(
+        store, host_order_dma=True, device_block_size_factor=1, num_blocks=64
+    )
+    keys = [_key(i) for i in range(4)]
+    for key, host in zip(keys, [41, 40, 11, 10]):
+        _seed_host(store, key, [host])
+    spec = m.prepare_load(keys, SimpleNamespace(req_id="r"))
+    assert spec.host_block_ids == [41, 40, 11, 10]
+    staged = rs.StagedTransferScheduler(m, 8, 1, host_order=True)
+    # Leave the free rows out of id order.
+    taken = staged.rows.take(3)
+    staged.rows.give([taken[2], taken[0], taken[1]])
+    staged.add_load_job(
+        1,
+        keys,
+        [30, 31, 32, 33],
+        "r",
+        pinned=spec.pinned,
+        host_block_ids=spec.host_block_ids,
+    )
+    staged.step(rs.StagedStepOutput())
+    (load,) = store.calls_named("load")
+    by_host = [keys[3], keys[2], keys[1], keys[0]]
+    assert load.args[0] == [sub_hashes(k)[0] for k in by_host]
+    assert load.args[1] == [0, 1, 2, 3]
+    store.complete_load(load.args[0])
+    out = rs.StagedStepOutput()
+    staged.step(out)
+    ((_, (rows, blocks)),) = out.unpacks.items()
+    assert (rows, blocks) == ([0, 1, 2, 3], [33, 32, 31, 30])
+
+
+def test_staged_load_without_host_blocks_keeps_key_order():
+    from vllm_torchtpu.offload import raiden_staging as rs
+
+    store = FakeKVCacheStore()
+    m = make_manager(store, device_block_size_factor=1, num_blocks=64)
+    keys = [_key(i) for i in range(3)]
+    for key, host in zip(keys, [12, 11, 10]):
+        _seed_host(store, key, [host])
+    spec = m.prepare_load(keys, SimpleNamespace(req_id="r"))
+    assert spec.host_block_ids is None
+    staged = rs.StagedTransferScheduler(m, 8, 1)
+    staged.add_load_job(1, keys, [30, 31, 32], "r", host_block_ids=None)
+    staged.step(rs.StagedStepOutput())
+    (load,) = store.calls_named("load")
+    assert load.args[0] == [sub_hashes(k)[0] for k in keys]
