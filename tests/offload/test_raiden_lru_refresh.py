@@ -167,6 +167,33 @@ def test_request_finished_refreshes_prefix_groups_when_mode_2():
             s._raiden_manager.refresh_chain.assert_not_called()
 
 
+def test_request_finished_refreshes_the_keys_the_base_finish_adds():
+    """vLLM's `request_finished` appends the keys of blocks the last step
+    completed; the refresh runs after it, so the chain includes them."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+
+    s = _bare_scheduler([_group(0)])
+    s._lru_refresh_on_finish = True
+    keys = [_group_key(i, 0) for i in range(2)]
+    s._req_status["r"] = SimpleNamespace(
+        group_states=[SimpleNamespace(offload_keys=keys)]
+    )
+    refreshed = []
+    s._raiden_manager.refresh_chain.side_effect = lambda k: refreshed.append(list(k))
+
+    def base_finish(request):
+        keys.append(_group_key(2, 0))
+        return False, None
+
+    with patch.object(
+        OffloadingConnectorScheduler, "request_finished", side_effect=base_finish
+    ):
+        assert s.request_finished(SimpleNamespace(request_id="r")) == (False, None)
+    assert refreshed == [[_group_key(i, 0) for i in range(3)]]
+
+
 def test_scheduler_reads_lru_refresh_from_extra_config():
     from tests.offload.test_raiden_store_offload import _make_scheduler_args
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler

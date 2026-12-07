@@ -555,6 +555,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
 
     def request_finished(self, request: Request, *args, **kwargs):
+        # The base adds the keys of the blocks the last step completed
+        # (`update_offload_keys`); refresh after it, so the chain has them.
+        finished = super().request_finished(request, *args, **kwargs)
         if self._lru_refresh_on_finish:
             self._refresh_chain(request.request_id)
         elif self._host_store.touch_on_finish and self._write_back is None:
@@ -562,7 +565,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             # a held chain is device-resident, and refreshing it now would put
             # host duplicates of live chains ahead of idle conversations'.
             self._refresh_chain(request.request_id)
-        return super().request_finished(request, *args, **kwargs)
+        return finished
 
     def _touch_on_flush(self, req_id: str) -> None:
         """`touch_on_finish` in write-back mode: refresh a held request's
