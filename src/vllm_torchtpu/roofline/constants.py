@@ -322,6 +322,36 @@ SUPPORTED_MODELS: Mapping[str, ModelSpec] = MappingProxyType(
             architectures=("GlmMoeDsaForCausalLM",),
             allowed_layer_kinds=frozenset({"mla", "dsa"}),
         ),
+        "deepseek_v41": ModelSpec(
+            canonical_id="deepseek_v41",
+            hf_repos=("deepseek-ai/DeepSeek-V4.1-Flash",),
+            model_types=("deepseek_v41", "deepseek_v41_text"),
+            architectures=("DeepseekV41ForCausalLM",),
+            allowed_layer_kinds=frozenset({"csa2", "mla", "dsa"}),
+            allowed_primitives=frozenset({"csa2", "engram", "inline_dspark"}),
+        ),
+        "minimax_m3_vl": ModelSpec(
+            canonical_id="minimax_m3_vl",
+            hf_repos=("MiniMaxAI/MiniMax-M3.1-Flash",),
+            model_types=("minimax_m3_vl", "minimax_m3_vl_text"),
+            architectures=(
+                "MiniMaxM3SparseForConditionalGeneration",
+                "MiniMaxM3SparseForCausalLM",
+            ),
+            allowed_layer_kinds=frozenset({"gqa"}),
+            allowed_primitives=frozenset({"msa"}),
+        ),
+        "qwen4_exp": ModelSpec(
+            canonical_id="qwen4_exp",
+            hf_repos=("Qwen/Qwen3.8-Flash-Next-FP8",),
+            model_types=("qwen4_exp", "qwen4_exp_text"),
+            architectures=(
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4ExpForCausalLM",
+            ),
+            allowed_layer_kinds=frozenset({"gqa", "gdn"}),
+            allowed_primitives=frozenset({"qsa", "ple_ngram", "mtp_block"}),
+        ),
     }
 )
 

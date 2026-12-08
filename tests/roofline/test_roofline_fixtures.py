@@ -37,6 +37,9 @@ SUPPORTED_FIXTURES: tuple[tuple[str, str, str], ...] = (
     ("qwen3_5_397b_nvfp4.json", "qwen3_5_moe", "nvidia/Qwen3.5-397B-A17B-NVFP4"),
     ("glm_5_2_fp8.json", "glm_moe_dsa", "zai-org/GLM-5.2-FP8"),
     ("glm_5_2_nvfp4.json", "glm_moe_dsa", "nvidia/GLM-5.2-NVFP4"),
+    ("deepseek_v4_1_flash.json", "deepseek_v41", "deepseek-ai/DeepSeek-V4.1-Flash"),
+    ("minimax_m3_1_flash.json", "minimax_m3_vl", "MiniMaxAI/MiniMax-M3.1-Flash"),
+    ("qwen3_8_flash_next_fp8.json", "qwen4_exp", "Qwen/Qwen3.8-Flash-Next-FP8"),
 )
 
 _EXPECTED_FIXTURE_GEOMETRY: dict[str, tuple[int, int, int, int, int, int]] = {
@@ -44,6 +47,9 @@ _EXPECTED_FIXTURE_GEOMETRY: dict[str, tuple[int, int, int, int, int, int]] = {
     "qwen3_5_397b_nvfp4.json": (60, 4096, 32, 2, 256, 512),
     "glm_5_2_fp8.json": (78, 6144, 64, 64, 192, 256),
     "glm_5_2_nvfp4.json": (78, 6144, 64, 64, 192, 256),
+    "deepseek_v4_1_flash.json": (40, 5120, 64, 1, 512, 384),
+    "minimax_m3_1_flash.json": (60, 6144, 64, 4, 128, 128),
+    "qwen3_8_flash_next_fp8.json": (48, 2560, 24, 2, 256, 512),
 }
 
 SYNTHETIC_NEGATIVE_CONTROLS: tuple[tuple[dict[str, object], str], ...] = (
@@ -59,16 +65,6 @@ SYNTHETIC_NEGATIVE_CONTROLS: tuple[tuple[dict[str, object], str], ...] = (
     ),
     (
         {
-            "model_type": "qwen4_exp",
-            "architectures": ["Qwen4ExpForCausalLM"],
-            "hidden_size": 4096,
-            "num_hidden_layers": 8,
-            "num_attention_heads": 32,
-        },
-        "qwen4_exp",
-    ),
-    (
-        {
             "model_type": "deepseek_v4",
             "architectures": ["DeepseekV4ForCausalLM"],
             "hidden_size": 6144,
@@ -76,26 +72,6 @@ SYNTHETIC_NEGATIVE_CONTROLS: tuple[tuple[dict[str, object], str], ...] = (
             "num_attention_heads": 64,
         },
         "deepseek_v4",
-    ),
-    (
-        {
-            "model_type": "deepseek_v41",
-            "architectures": ["DeepseekV41ForCausalLM"],
-            "hidden_size": 6144,
-            "num_hidden_layers": 8,
-            "num_attention_heads": 64,
-        },
-        "deepseek_v41",
-    ),
-    (
-        {
-            "model_type": "minimax_m3_vl",
-            "architectures": ["MiniMaxM3VLForConditionalGeneration"],
-            "hidden_size": 4096,
-            "num_hidden_layers": 8,
-            "num_attention_heads": 32,
-        },
-        "minimax_m3_vl",
     ),
     (
         {
