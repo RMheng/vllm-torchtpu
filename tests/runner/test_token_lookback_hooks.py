@@ -183,27 +183,27 @@ def test_token_lookback_model_mixin_defaults_to_zero() -> None:
         (False, 0, True, 3, 0),
     ],
 )
-def test_should_configure_lookback_staging_from_model(
+def test_should_configure_lookback_staging_via_init_token_lookback(
     is_mixin: bool,
     depth: int,
     async_scheduling: bool,
     spec_k: int,
     expected_cols: int,
 ) -> None:
-    model = _DummyLookbackModel(depth=depth) if is_mixin else _DummyPlainModel()
-    spec_cfg = (
+    runner = object.__new__(TPUModelRunner)
+    runner.model = _DummyLookbackModel(depth=depth) if is_mixin else _DummyPlainModel()
+    runner.max_num_reqs = 16
+    runner.max_model_len = 65536
+    runner.device = torch.device("cpu")
+    runner.scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
+    runner.speculative_config = (
         SimpleNamespace(num_speculative_tokens=spec_k, method="ngram")
         if spec_k > 0
         else None
     )
-    device = torch.device("cpu")
-    buf = TokenLookbackBuffer.from_model(
-        model,
-        max_num_reqs=16,
-        device=device,
-        async_scheduling=async_scheduling,
-        speculative_config=spec_cfg,
-    )
+
+    TPUModelRunner._init_token_lookback(runner)
+    buf = runner._token_lookback
 
     if expected_cols > 0:
         assert isinstance(buf, TokenLookbackBuffer)
@@ -214,7 +214,7 @@ def test_should_configure_lookback_staging_from_model(
         assert torch.all(buf.cpu == LOOKBACK_PAD_TOKEN_ID)
         assert buf.dummy.shape == (16, depth)
         assert buf.dummy.dtype == torch.int32
-        assert buf.dummy.device == device
+        assert buf.dummy.device == runner.device
         assert torch.all(buf.dummy == LOOKBACK_PAD_TOKEN_ID)
         assert buf.current is None
     else:
@@ -370,13 +370,15 @@ def test_should_shift_lookback_for_async_spec_rejections_through_prepare_inputs(
         max_num_reqs=6, depth=3, device=runner.device, extra_spec_cols=3
     )
     runner._token_lookback = buf
+    # Non-identity req_id -> prev-step index mapping so indexing num_rejected
+    # by batch row instead of rejected_seq_idx would fail every row.
     runner._pre_async_results = AsyncPreResults(
-        req_ids=["req0", "req1", "req2"],
+        req_ids=["req1", "req2", "req0"],
         next_tokens_tpu=torch.zeros((3, 4), dtype=torch.int32),
         request_seq_lens=[],
         discard_sampled_tokens_req_indices=[],
-        req_id_to_index_copy={"req0": 0, "req1": 1, "req2": 2},
-        spec_decode_num_rejected_tokens=torch.tensor([1, 3, 0], dtype=torch.int32),
+        req_id_to_index_copy={"req0": 2, "req1": 0, "req2": 1},
+        spec_decode_num_rejected_tokens=torch.tensor([3, 0, 1], dtype=torch.int32),
     )
 
     TPUModelRunner._prepare_inputs(runner, _scheduler_output([1, 1, 1, 1]), 0, 4, 4)
@@ -391,6 +393,19 @@ def test_should_shift_lookback_for_async_spec_rejections_through_prepare_inputs(
         [401, 400, -1],  # new req (rejected_seq_idx=-1) -> shift=0
         [-1, -1, -1],  # inactive row >= target_num_reqs
         [-1, -1, -1],  # inactive row >= target_num_reqs
+    ]
+
+    # Non-zero start_index maps chunk rows [req1, req2, req3] via permuted indices.
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output([1, 1, 1, 1]), 1, 4, 4)
+    shifted_chunk1 = buf.current
+    assert shifted_chunk1 is not None
+    assert shifted_chunk1.tolist() == [
+        [-1, 209, 208],  # req1 (idx 0 -> rejected=3)
+        [-1, -1, -1],  # req2 (idx 1 -> rejected=0)
+        [401, 400, -1],  # req3 (idx -1 -> shift=0)
+        [-1, -1, -1],
+        [-1, -1, -1],
+        [-1, -1, -1],
     ]
 
     # Without pending async rejections, _prepare_inputs slices the first depth cols.
@@ -621,13 +636,13 @@ def test_should_shift_lookback_for_async_spec_rejections_on_tpu() -> None:
     buf = TokenLookbackBuffer(max_num_reqs=6, depth=3, device=dev, extra_spec_cols=3)
     runner._token_lookback = buf
     runner._pre_async_results = AsyncPreResults(
-        req_ids=["req0", "req1", "req2"],
+        req_ids=["req1", "req2", "req0"],
         next_tokens_tpu=torch.zeros((3, 4), dtype=torch.int32, device=dev),
         request_seq_lens=[],
         discard_sampled_tokens_req_indices=[],
-        req_id_to_index_copy={"req0": 0, "req1": 1, "req2": 2},
+        req_id_to_index_copy={"req0": 2, "req1": 0, "req2": 1},
         spec_decode_num_rejected_tokens=torch.tensor(
-            [1, 3, 0], dtype=torch.int32, device=dev
+            [3, 0, 1], dtype=torch.int32, device=dev
         ),
     )
 
@@ -645,3 +660,72 @@ def test_should_shift_lookback_for_async_spec_rejections_on_tpu() -> None:
         [-1, -1, -1],
         [-1, -1, -1],
     ]
+
+
+def test_should_precompile_lookback_shift_and_slice_in_async_spec_glue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_precompile_async_spec_glue warms lookback shift for each chunk capacity
+    and the unshifted slice when extra_spec_cols > 0, and skips otherwise."""
+    warmed_shifts: list[
+        tuple[tuple[int, ...], int, tuple[int, ...], tuple[int, ...]]
+    ] = []
+    warmed_slices: list[tuple[tuple[int, ...], int]] = []
+
+    def _record_shift(staged, depth, num_rejected, seq_idx):
+        warmed_shifts.append(
+            (
+                tuple(staged.shape),
+                depth,
+                tuple(num_rejected.shape),
+                tuple(seq_idx.shape),
+            )
+        )
+        return staged[:, :depth]
+
+    def _record_slice(staged, depth):
+        warmed_slices.append((tuple(staged.shape), depth))
+        return staged[:, :depth]
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.token_lookback.compiled_shift_lookback_token_ids",
+        _record_shift,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.token_lookback.compiled_slice_lookback_token_ids",
+        _record_slice,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.synchronize_tensors",
+        lambda *_a, **_kw: None,
+    )
+
+    device = torch.device("cpu")
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        _is_async_drafter=True,
+        _async_spec_glue_shapes=lambda: ([], []),
+        _async_spec_source_rows=lambda: 48,
+        _chunk_request_capacities=lambda: [16, 32],
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        max_num_reqs=32,
+        device=device,
+        uses_mrope=False,
+        _token_lookback=TokenLookbackBuffer(
+            max_num_reqs=32, depth=3, device=device, extra_spec_cols=5
+        ),
+    )
+
+    TPUModelRunner._precompile_async_spec_glue(runner)
+    assert warmed_shifts == [
+        ((32, 8), 3, (48,), (16,)),
+        ((32, 8), 3, (48,), (32,)),
+    ]
+    assert warmed_slices == [((32, 8), 3)]
+
+    warmed_shifts.clear()
+    warmed_slices.clear()
+    runner._token_lookback = None
+    TPUModelRunner._precompile_async_spec_glue(runner)
+    assert warmed_shifts == []
+    assert warmed_slices == []

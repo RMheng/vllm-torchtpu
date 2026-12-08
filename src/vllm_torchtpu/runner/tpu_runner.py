@@ -6541,6 +6541,18 @@ class TPUModelRunner(GPUModelRunner):
 
         return async_output
 
+    def _init_token_lookback(self) -> None:
+        """Allocate reusable lookback buffers for ``TokenLookbackModel``."""
+        # TPUModelRunner does not delegate to GPUModelRunner.load_model; H2D
+        # uploads in _prepare_inputs share the runner's input staging fence.
+        self._token_lookback = token_lookback.TokenLookbackBuffer.from_model(
+            self.model,
+            max_num_reqs=self.max_num_reqs,
+            device=self.device,
+            async_scheduling=bool(self.scheduler_config.async_scheduling),
+            speculative_config=self.speculative_config,
+        )
+
     def load_model(self) -> None:
         self.device_config.device = torch.device("tpu")
         self.device = self.device_config.device
@@ -6601,16 +6613,7 @@ class TPUModelRunner(GPUModelRunner):
         if self.is_pooling_model:
             self._resolve_static_pooler()
         self._needs_host_schedule = isinstance(self.model, utils.HostScheduleModel)
-        # Allocate reusable lookback buffers after model load (TPUModelRunner
-        # does not delegate to GPUModelRunner.load_model); H2D uploads in
-        # _prepare_inputs share the runner's input staging fence.
-        self._token_lookback = token_lookback.TokenLookbackBuffer.from_model(
-            self.model,
-            max_num_reqs=self.max_num_reqs,
-            device=self.device,
-            async_scheduling=bool(self.scheduler_config.async_scheduling),
-            speculative_config=self.speculative_config,
-        )
+        self._init_token_lookback()
         if self.parallel_config.pipeline_parallel_size > 1:
             # A sparse model's layers share one top-k index table, and under a
             # pipeline the layer that writes it and the layers that reuse it
@@ -8088,6 +8091,24 @@ class TPUModelRunner(GPUModelRunner):
             ):
                 out = compiled_extract_draft_token_ids(
                     zeros(num_tokens), zeros(logits_len), zeros(logits_len)
+                )
+                synchronize_tensors(out)
+            if (
+                self._token_lookback is not None
+                and self._token_lookback.extra_spec_cols > 0
+            ):
+                depth = self._token_lookback.depth
+                staged_lookback = zeros(
+                    self.max_num_reqs,
+                    depth + self._token_lookback.extra_spec_cols,
+                )
+                for chunk_reqs in self._chunk_request_capacities():
+                    out = token_lookback.compiled_shift_lookback_token_ids(
+                        staged_lookback, depth, num_rejected, zeros(chunk_reqs)
+                    )
+                    synchronize_tensors(out)
+                out = token_lookback.compiled_slice_lookback_token_ids(
+                    staged_lookback, depth
                 )
                 synchronize_tensors(out)
             logger.info(

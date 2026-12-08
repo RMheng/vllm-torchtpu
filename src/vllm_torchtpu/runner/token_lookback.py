@@ -16,12 +16,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
 from vllm_torchtpu import utils
+from vllm_torchtpu.compilation.decorators import tpu_compile
+
+if TYPE_CHECKING:
+    from vllm.config.speculative import SpeculativeConfig
 
 LOOKBACK_PAD_TOKEN_ID: int = -1
 
@@ -117,6 +121,49 @@ def shift_lookback_token_ids(
     return torch.where(in_bounds, gathered, pad)
 
 
+def slice_lookback_token_ids(
+    staged_lookback: torch.Tensor,
+    depth: int,
+) -> torch.Tensor:
+    """Return the leading ``depth`` columns of ``staged_lookback``."""
+    return staged_lookback[:, :depth].contiguous()
+
+
+# Compiled on TPU so async-spec lookback shift/slice each run as one cached
+# program keyed on input shapes alone (warmed in `_precompile_async_spec_glue`,
+# matching `compiled_subtract_num_rejected_tokens` in `tpu_runner_async_output`).
+_shift_lookback_token_ids_tpu = tpu_compile(shift_lookback_token_ids)
+_slice_lookback_token_ids_tpu = tpu_compile(slice_lookback_token_ids)
+
+
+def compiled_shift_lookback_token_ids(
+    staged_lookback: torch.Tensor,
+    depth: int,
+    num_rejected: torch.Tensor,
+    rejected_seq_idx: torch.Tensor,
+) -> torch.Tensor:
+    """`shift_lookback_token_ids`, as one compiled program on TPU."""
+    fn = (
+        _shift_lookback_token_ids_tpu
+        if staged_lookback.device.type == "tpu"
+        else shift_lookback_token_ids
+    )
+    return fn(staged_lookback, depth, num_rejected, rejected_seq_idx)
+
+
+def compiled_slice_lookback_token_ids(
+    staged_lookback: torch.Tensor,
+    depth: int,
+) -> torch.Tensor:
+    """`slice_lookback_token_ids`, as one compiled program on TPU."""
+    fn = (
+        _slice_lookback_token_ids_tpu
+        if staged_lookback.device.type == "tpu"
+        else slice_lookback_token_ids
+    )
+    return fn(staged_lookback, depth)
+
+
 class TokenLookbackBuffer:
     """Reusable host staging and cached dummy buffers for token lookback.
 
@@ -163,7 +210,7 @@ class TokenLookbackBuffer:
         max_num_reqs: int,
         device: torch.device,
         async_scheduling: bool,
-        speculative_config: Any,
+        speculative_config: SpeculativeConfig | None,
     ) -> TokenLookbackBuffer | None:
         if (
             not isinstance(model, utils.TokenLookbackModel)
@@ -171,7 +218,7 @@ class TokenLookbackBuffer:
         ):
             return None
         extra_spec_cols = (
-            int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+            int(speculative_config.num_speculative_tokens or 0)
             if (async_scheduling and speculative_config is not None)
             else 0
         )
@@ -202,11 +249,11 @@ class TokenLookbackBuffer:
         staged = self.cpu.to(self.device, non_blocking=True)
         if self.extra_spec_cols > 0:
             if rejected_seq_idx is not None and num_rejected is not None:
-                self.current = shift_lookback_token_ids(
+                self.current = compiled_shift_lookback_token_ids(
                     staged, self.depth, num_rejected, rejected_seq_idx
                 )
             else:
-                self.current = staged[:, : self.depth].contiguous()
+                self.current = compiled_slice_lookback_token_ids(staged, self.depth)
         else:
             self.current = staged
         return self.current
