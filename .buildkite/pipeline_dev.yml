@@ -86,81 +86,75 @@ steps:
           limit: 2
 
   # -----------------------------------------------------------------
-  # Demo 1: offline_inference.py
-  # The simplest pattern — run a Python script inside the image.
-  # Starting point for any offline batch-inference experiment.
+  # v6e perf baseline recalibration for #3905 (throwaway branch, never merged)
+  # Review asked for the v6e baselines of these three configs to be calibrated
+  # with --gate-ttft-max-concurrency 0: they run 64 clients against a
+  # prefill-admission capacity of 32 (dp4-tp2) or 8 (tp8), where median TTFT
+  # is queue position.
+  #
+  # Three runs of each config on a v6e 2x4 slice, each in a pod of its own.
+  # --skip-perf-check: these runs produce the numbers, they are not gated on
+  # the baseline they replace. Each run writes to a directory of its own under
+  # ARTIFACTS_DIR, so the three runs' result files keep distinct artifact names.
   # -----------------------------------------------------------------
-  - label: "[demo] offline_inference.py (Qwen3-0.6B)"
-    key: demo_offline_inference
+  - label: ":tpu: v6e calibration run: {{matrix.config}} (run {{matrix.run}})"
+    key: v6e_calibration_runs
     if: 'build.env("K3_PD_CONFIG") == null'
     depends_on: build_docker
+    matrix:
+      setup:
+        config:
+          - "qwen3.5-35b-fp8-dp4-tp2-ep"
+          - "qwen3-coder-30b-tp8-ep"
+          - "qwen3.5-35b-fp8-tp8-ep"
+        run: ["1", "2", "3"]
+    timeout_in_minutes: 1440
     agents:
       queue: "kube"
     plugins:
       - kubernetes:
           podTemplate: tpu-launcher
     env:
-      SHAPE: "tpu7x-standard-1t/1x1x1"
+      SHAPE: "ct6e-standard-8t/2x4"
+      TPU_ACCELERATOR_TYPE: "v6e"
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      BENCHMARK_WARMUP_RUNS: "1"
+      ARTIFACTS_DIR: "perf_eval_results"
     commands:
-      - |
-        # Customize --model / --max-model-len / --max-tokens as needed.
-        # Add --tensor_parallel_size=N for TP/EP runs, and set SHAPE to
-        # tpu7x-standard-4t/2x2x1 when it needs more than one chip.
-        .buildkite/kubernetes/run.sh bash -c '
-          python3 examples/offline_inference.py \
-            --model Qwen/Qwen3-0.6B \
-            --max-model-len 256 \
-            --max-num-batched-tokens 256 \
-            --max-tokens 32'
+      - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config {{matrix.config}} --perf-suites bench_serve --eval-suites none --skip-perf-check --results-dir perf_eval_results/{{matrix.config}}/run{{matrix.run}}
 
-  # -----------------------------------------------------------------
-  # Demo 2: run one specific unit test
-  # The fastest way to iterate on a single test instead of waiting for the
-  # full "Unit Tests - General (PR)" job in CI.
-  # -----------------------------------------------------------------
-  - label: "[demo] pytest one file"
-    key: demo_pytest
+  # The baseline of each config, as the median of its three runs with median
+  # TTFT left out. Runs only when all nine runs passed. A config with fewer
+  # than three result files stops the step: check_regression.py would
+  # otherwise calibrate from the runs it found.
+  - label: ":bar_chart: v6e calibrate with --gate-ttft-max-concurrency 0"
+    key: v6e_calibrate
     if: 'build.env("K3_PD_CONFIG") == null'
-    depends_on: build_docker
+    depends_on: v6e_calibration_runs
     agents:
-      queue: "kube"
-    plugins:
-      - kubernetes:
-          podTemplate: tpu-launcher
-    env:
-      SHAPE: "tpu7x-standard-1t/1x1x1"
+      queue: cpu
     commands:
       - |
-        # Swap in your own file / -k selector. `-m 'not nightly'` mirrors what
-        # CI runs on PRs; drop it to include nightly-marked tests.
-        .buildkite/kubernetes/run.sh bash -c '
-          pytest -sv --timeout=600 -m "not nightly" \
-            tests/runner/test_tpu_runner.py'
-
-  # -----------------------------------------------------------------
-  # Demo 3: repeat a test N times (flake hunting / A-B rate comparison)
-  # Use Buildkite's matrix instead of copy-pasting the step N times —
-  # {{matrix}} interpolates into the label so each parallel job is uniquely
-  # named. To prove "commit X caused a flake", run this at X and at X^ and
-  # compare the pass RATES, not a single run.
-  # -----------------------------------------------------------------
-  - label: "[demo] stress: pytest one file (run {{matrix}})"
-    key: demo_stress
-    if: 'build.env("K3_PD_CONFIG") == null'
-    depends_on: build_docker
-    agents:
-      queue: "kube"
-    plugins:
-      - kubernetes:
-          podTemplate: tpu-launcher
-    env:
-      SHAPE: "tpu7x-standard-1t/1x1x1"
-    matrix: ["1", "2", "3", "4", "5"]
-    commands:
-      - |
-        .buildkite/kubernetes/run.sh bash -c '
-          pytest -sv --timeout=600 -m "not nightly" \
-            tests/runner/test_tpu_runner.py'
+        set -euo pipefail
+        buildkite-agent artifact download "perf_eval_results/*/run*/isl*_osl*_c*.json" .
+        mkdir -p calibrated
+        for config in qwen3.5-35b-fp8-dp4-tp2-ep qwen3-coder-30b-tp8-ep qwen3.5-35b-fp8-tp8-ep; do
+          for run in 1 2 3; do
+            if ! ls "perf_eval_results/$$config/run$$run"/isl*_osl*_c*.json >/dev/null 2>&1; then
+              echo "ERROR: no result file for $$config run $$run" >&2
+              exit 1
+            fi
+          done
+          python3 scripts/vllm/benchmarking/check_regression.py \
+            --mode perf --calibrate --gate-ttft-max-concurrency 0 \
+            --results-dir "perf_eval_results/$$config/run1" \
+            --results-dir "perf_eval_results/$$config/run2" \
+            --results-dir "perf_eval_results/$$config/run3" \
+            > "calibrated/$$config.baseline.json"
+          echo "--- $$config"
+          cat "calibrated/$$config.baseline.json"
+        done
+        buildkite-agent artifact upload "calibrated/*.baseline.json"
 
   # -----------------------------------------------------------------
   # Kimi-K3 megakernel AgentX, on a build that sets K3_PD_CONFIG
