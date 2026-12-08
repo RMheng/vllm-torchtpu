@@ -16,6 +16,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/../release/lib.sh"
 echo "--- Cleaning up old Docker images and cache"
 bash "${SCRIPT_DIR}/cleanup_docker.sh"
 
@@ -44,6 +46,10 @@ fi
 
 BASE_TAG="${COMMIT_HASH}-${VLLM_COMMIT_HASH}${IMAGE_SUFFIX}"
 BASE_IMAGE_TAG="${IMAGE_REPO}:${BASE_TAG}"
+BUILD_LABEL_ARGS=()
+if [[ "${COMMIT_HASH}" =~ ^[0-9a-f]{40}$ ]]; then
+  BUILD_LABEL_ARGS+=(--label "$(image_revision_label "${COMMIT_HASH}")")
+fi
 
 # CI_IMAGE=<image> (the dev target only): publish that image as this build's
 # and build nothing, as K3_ENGINE_IMAGE does for the Kimi-K3 engine image. The
@@ -76,6 +82,41 @@ if [ -z "${CANARY_LEG}" ]; then
   fi
 fi
 
+# Publish main-branch tags only for true main builds (pinned vLLM, non-PR,
+# non-merge-queue, non-tag, non-canary, and no custom image or vLLM overrides).
+is_true_main_build() {
+  [[ "${BUILDKITE_BRANCH:-}" == "main" ]] || return 1
+  [[ -z "${BUILDKITE_PULL_REQUEST:-}" || "${BUILDKITE_PULL_REQUEST}" == "false" ]] || return 1
+  [[ -z "${BUILDKITE_MERGE_QUEUE_BASE_BRANCH:-}" ]] || return 1
+  [[ -z "${BUILDKITE_TAG:-}" ]] || return 1
+  [[ -z "${CI_IMAGE:-}" ]] || return 1
+  [[ -z "${CANARY_LEG}" && "${TORCHTPU_NIGHTLY:-0}" != "1" ]] || return 1
+  [[ -z "${VLLM_COMMIT_HASH_OVERRIDE:-}" ]] || return 1
+  [[ "${COMMIT_HASH}" != "latest" && "${COMMIT_HASH}" != "HEAD" ]] || return 1
+  case "${CI_SUITE:-}" in
+    vllm-canary | integration) return 1 ;;
+  esac
+  case "${BUILDKITE_PIPELINE_SLUG:-}" in
+    vllm-torchtpu-canary-* | vllm-torchtpu-integration | vllm-torchtpu-dev) return 1 ;;
+  esac
+  return 0
+}
+
+publish_main_image_tags() {
+  if ! is_true_main_build; then
+    return 0
+  fi
+  local main_marker_tag="${IMAGE_REPO}:main-${BASE_TAG}"
+  local main_latest_tag="${IMAGE_REPO}:main-latest${IMAGE_SUFFIX}"
+  echo "--- Publishing main-branch image tags: ${main_marker_tag}, ${main_latest_tag}"
+  # --prefer-index=false copies the manifest as-is so both tags resolve to the
+  # exact same digest as BASE_IMAGE_TAG rather than wrapping it in a new index.
+  docker buildx imagetools create --prefer-index=false \
+    -t "${main_marker_tag}" \
+    -t "${main_latest_tag}" \
+    "${BASE_IMAGE_TAG}"
+}
+
 # A rerun of a commit - a retried build, or a second build of the same commit -
 # finds its image in the registry already: publish it and skip the build, as
 # build_k3_engine_image.sh does for the engine image. The tag names this commit
@@ -87,6 +128,7 @@ fi
 if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
     && docker manifest inspect "${BASE_IMAGE_TAG}" >/dev/null 2>&1; then
   echo "--- ${BASE_IMAGE_TAG} is already in the registry; reusing it"
+  publish_main_image_tags
   buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
   echo "--- Done setup_docker_env.sh"
   exit 0
@@ -95,13 +137,15 @@ fi
 if [ -z "${CANARY_LEG}" ]; then
   echo "--- Building Docker Image: ${BASE_IMAGE_TAG} (target: ${TARGET})"
   # Run build_image.sh and pass VLLM_COMMIT_HASH directly as a build argument
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
-
-  # Publish image tag metadata for downstream test steps
-  buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
+  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" "${BUILD_LABEL_ARGS[@]}"
 
   echo "--- Pushing Docker Image to Registry"
   docker push "${BASE_IMAGE_TAG}"
+
+  publish_main_image_tags
+
+  # Publish image tag metadata for downstream test steps
+  buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
 
   echo "--- Cleaning up local built image"
   docker rmi "${BASE_IMAGE_TAG}" || true
@@ -147,7 +191,7 @@ esac
 echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
 if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then
   echo "Base image not found in registry. Building base image: ${BASE_IMAGE_TAG}"
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
+  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" "${BUILD_LABEL_ARGS[@]}"
   echo "Pushing base image to registry..."
   docker push "${BASE_IMAGE_TAG}"
 else
