@@ -39,6 +39,7 @@ group. Each rank's w13 is already [gate | up] over its own slice, which is the
 per-shard layout the kernel expects, so the weights go in as they are.
 """
 
+import inspect
 from typing import Any
 
 import jax
@@ -107,6 +108,130 @@ def unsupported_reason(layer) -> str | None:
     return None
 
 
+_W4_ITEMSIZE_BITS = 4
+
+
+def _maybe_unpack_int4(w: jax.Array) -> jax.Array:
+    """Unpack int32-packed K-major int4 weights [E, K // 8, N] -> int4 [E, K, N]."""
+    if w.dtype != jnp.int32:
+        return w
+    w_s4 = lax.bitcast_convert_type(w, jnp.int4)  # [E, K // 8, N, 8]
+    return jnp.swapaxes(w_s4, -1, -2).reshape(w.shape[0], w.shape[1] * 8, w.shape[2])
+
+
+def _kernel_supports_kwarg(kernel: Any, name: str) -> bool:
+    """Whether `kernel` accepts keyword argument `name`."""
+    try:
+        return name in inspect.signature(kernel).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _make_routing_gmm_plan(
+    plan_cls: Any,
+    *,
+    is_4bit: bool = False,
+) -> Any | None:
+    """Build `RoutingGmmPlan` for performance/accumulation overrides only."""
+    if plan_cls is None:
+        return None
+    kwargs: dict[str, Any] = {}
+    acc_override = envs.TPU_ROUTING_MOE_ACC_DTYPE.strip().lower()
+    if acc_override in ("fp32", "float32"):
+        kwargs["acc_dtype"] = jnp.float32
+    elif acc_override in ("bf16", "bfloat16"):
+        kwargs["acc_dtype"] = jnp.bfloat16
+    elif is_4bit:
+        kwargs["acc_dtype"] = jnp.float32
+    if not kwargs:
+        return None
+    return plan_cls(**kwargs)
+
+
+def _build_routing_moe_call_kwargs(
+    kernel: Any,
+    *,
+    moe_plan_cls: Any,
+    gmm_plan_cls: Any,
+    storage_w_dtype: jnp.dtype,
+    w_dtype: Any = None,
+    remote_scatter: bool | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Build `modular.routing_moe` kwargs and report if bitcast runs in-kernel."""
+    target_w_dtype = None if w_dtype is None else jnp.dtype(w_dtype)
+    if (
+        target_w_dtype is not None
+        and storage_w_dtype != jnp.int32
+        and jax.dtypes.itemsize_bits(storage_w_dtype)
+        != jax.dtypes.itemsize_bits(target_w_dtype)
+    ):
+        raise ValueError(
+            f"Weight dtype {storage_w_dtype} must have the same bitwidth as"
+            f" w_dtype {target_w_dtype}."
+        )
+    effective_w_dtype = (
+        storage_w_dtype if target_w_dtype is None else target_w_dtype
+    )
+    is_4bit = jax.dtypes.itemsize_bits(effective_w_dtype) == _W4_ITEMSIZE_BITS
+    gmm_plan = _make_routing_gmm_plan(gmm_plan_cls, is_4bit=is_4bit)
+
+    call_kwargs: dict[str, Any] = {}
+    if _kernel_supports_kwarg(kernel, "plan"):
+        plan_kwargs: dict[str, Any] = {}
+        if remote_scatter is not None:
+            plan_kwargs["remote_scatter"] = remote_scatter
+        if gmm_plan is not None:
+            plan_kwargs["gmm_plan"] = gmm_plan
+        if plan_kwargs and moe_plan_cls is not None:
+            call_kwargs["plan"] = moe_plan_cls(**plan_kwargs)
+    else:
+        if remote_scatter is not None and moe_plan_cls is not None:
+            call_kwargs["moe_plan"] = moe_plan_cls(remote_scatter=remote_scatter)
+        if gmm_plan is not None:
+            call_kwargs["gmm_plan"] = gmm_plan
+
+    if target_w_dtype is None or (
+        storage_w_dtype != jnp.int32 and target_w_dtype == storage_w_dtype
+    ):
+        return call_kwargs, True
+
+    if storage_w_dtype != jnp.int32 and _kernel_supports_kwarg(kernel, "w_dtype"):
+        call_kwargs["w_dtype"] = target_w_dtype
+        return call_kwargs, True
+
+    if storage_w_dtype != jnp.int32:
+        logger.warning_once(
+            "[MoE]: Installed tokamax modular.routing_moe lacks `w_dtype`; "
+            "falling back to XLA bitcast_convert_type for %s weights.",
+            target_w_dtype,
+        )
+    return call_kwargs, False
+
+
+def _prepare_routing_moe_weight(
+    w: jax.Array,
+    *,
+    w_dtype: Any,
+    use_in_kernel_bitcast: bool,
+) -> jax.Array:
+    """Unpack int32 fallback or bitcast carrier if in-kernel `w_dtype` is absent."""
+    if w.dtype == jnp.int32:
+        return _maybe_unpack_int4(w)
+    if (
+        w_dtype is not None
+        and not use_in_kernel_bitcast
+        and w.dtype != jnp.dtype(w_dtype)
+    ):
+        target = jnp.dtype(w_dtype)
+        if jax.dtypes.itemsize_bits(w.dtype) != jax.dtypes.itemsize_bits(target):
+            raise ValueError(
+                f"Weight dtype {w.dtype} must have the same bitwidth as"
+                f" w_dtype {target}."
+            )
+        return lax.bitcast_convert_type(w, target)
+    return w
+
+
 def _route(
     gating: jax.Array,
     topk: int,
@@ -154,6 +279,7 @@ def _build_op(
     mesh_expert_order: tuple[int, ...] | None,
     replica_groups: tuple[tuple[int, ...], ...],
     remote_scatter: bool,
+    w_dtype: Any = None,
 ):
     topk_impl = envs.TPU_MOE_ROUTER_TOPK
     key = (
@@ -165,12 +291,16 @@ def _build_op(
         replica_groups,
         remote_scatter,
         topk_impl,
+        w_dtype,
     )
     cached = _OPS.get(key)
     if cached is not None:
         return cached
     # Imported here, where USE_ROUTING_MOE has asked for the kernel: this module
     # is imported for every model, and only this path needs tokamax.
+    # pyrefly: ignore[missing-import]
+    from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
+
     # pyrefly: ignore[missing-import]
     from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
 
@@ -221,6 +351,42 @@ def _build_op(
             out_specs=(spec, spec, spec),
             check_vma=False,
         )(x, gating, rank)
+        call_kwargs, use_in_kernel_bitcast = _build_routing_moe_call_kwargs(
+            tk_modular.routing_moe,
+            moe_plan_cls=tk_plan.RoutingMoEPlan,
+            gmm_plan_cls=tk_gmm_plan.RoutingGmmPlan,
+            storage_w_dtype=w1.dtype,
+            w_dtype=w_dtype,
+            remote_scatter=remote_scatter,
+        )
+        if w1.dtype == jnp.int32 or (
+            w_dtype is not None and not use_in_kernel_bitcast
+        ):
+            w1 = jax.shard_map(
+                lambda w: _prepare_routing_moe_weight(
+                    w,
+                    w_dtype=w_dtype,
+                    use_in_kernel_bitcast=use_in_kernel_bitcast,
+                ),
+                mesh=mesh,
+                in_specs=spec,
+                out_specs=spec,
+                check_vma=False,
+            )(w1)
+        if w2.dtype == jnp.int32 or (
+            w_dtype is not None and not use_in_kernel_bitcast
+        ):
+            w2 = jax.shard_map(
+                lambda w: _prepare_routing_moe_weight(
+                    w,
+                    w_dtype=w_dtype,
+                    use_in_kernel_bitcast=use_in_kernel_bitcast,
+                ),
+                mesh=mesh,
+                in_specs=spec,
+                out_specs=spec,
+                check_vma=False,
+            )(w2)
         out = tk_modular.routing_moe(
             x,
             weights,
@@ -236,8 +402,8 @@ def _build_op(
             tp_axis=None,
             ep_axis=EP_AXIS_NAME,
             use_sp=True,
-            moe_plan=tk_plan.RoutingMoEPlan(remote_scatter=remote_scatter),
             ep_shard_idx=rank.reshape(-1),
+            **call_kwargs,
         )
         return jax.shard_map(
             lambda out_l: layout.restore(out_l, EP_AXIS_NAME),
@@ -275,6 +441,10 @@ def _tp_moe_fn(
     activation: str,
     kernel,
     topk_impl: str | None = None,
+    w_dtype: Any = None,
+    *,
+    moe_plan_cls: Any = None,
+    gmm_plan_cls: Any = None,
 ):
     """The TP op's body: `kernel` is tokamax's `modular.routing_moe`.
 
@@ -291,9 +461,22 @@ def _tp_moe_fn(
     rows = PartitionSpec(axis)
     replicated = PartitionSpec()
 
-    def relabel(a: jax.Array, out_spec: PartitionSpec) -> jax.Array:
+    def relabel(
+        a: jax.Array,
+        out_spec: PartitionSpec,
+        prepare_weight: bool = False,
+        use_in_kernel_bitcast: bool = True,
+    ) -> jax.Array:
         return jax.shard_map(
-            lambda v: v,
+            (
+                lambda v: _prepare_routing_moe_weight(
+                    v,
+                    w_dtype=w_dtype,
+                    use_in_kernel_bitcast=use_in_kernel_bitcast,
+                )
+            )
+            if prepare_weight
+            else (lambda v: v),
             mesh=mesh,
             in_specs=rows,
             out_specs=out_spec,
@@ -328,10 +511,28 @@ def _tp_moe_fn(
         # Each rank quantized its own w2 slice, so w2's scale blocks are split
         # along the intermediate dim too; concatenated over ranks there is more
         # than one block, which is what makes the kernel split them as well.
-        w1 = relabel(w1, PartitionSpec(None, None, axis))
-        w2 = relabel(w2, PartitionSpec(None, axis, None))
+        call_kwargs, use_in_kernel_bitcast = _build_routing_moe_call_kwargs(
+            kernel,
+            moe_plan_cls=moe_plan_cls,
+            gmm_plan_cls=gmm_plan_cls,
+            storage_w_dtype=w1.dtype,
+            w_dtype=w_dtype,
+        )
+        w1 = relabel(
+            w1,
+            PartitionSpec(None, None, axis),
+            prepare_weight=True,
+            use_in_kernel_bitcast=use_in_kernel_bitcast,
+        )
+        w2 = relabel(
+            w2,
+            PartitionSpec(None, axis, None),
+            prepare_weight=True,
+            use_in_kernel_bitcast=use_in_kernel_bitcast,
+        )
         w1_scale = relabel(w1_scale, PartitionSpec(None, None, None, axis))
         w2_scale = relabel(w2_scale, PartitionSpec(None, axis, None, None))
+
         out = kernel(
             x,
             weights,
@@ -348,6 +549,7 @@ def _tp_moe_fn(
             ep_axis=None,
             use_sp=False,
             reduce_output=True,
+            **call_kwargs,
         )
         # The kernel all-reduces over the TP axis, so every rank gets the
         # whole result for its own (identical) tokens.
@@ -368,14 +570,29 @@ def _build_tp_op(
     renormalize: bool,
     scoring_fn: str,
     activation: str,
+    w_dtype: Any = None,
 ):
     topk_impl = envs.TPU_MOE_ROUTER_TOPK
-    key = ("tp", topk, renormalize, scoring_fn, activation, topk_impl)
+    key = (
+        "tp",
+        topk,
+        renormalize,
+        scoring_fn,
+        activation,
+        topk_impl,
+        w_dtype,
+    )
     cached = _OPS.get(key)
     if cached is not None:
         return cached
     # pyrefly: ignore[missing-import]
+    from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
+
+    # pyrefly: ignore[missing-import]
     from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
+
+    # pyrefly: ignore[missing-import]
+    from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
     name = ROUTING_MOE_OP_NAME if not _OPS else f"{ROUTING_MOE_OP_NAME}_{len(_OPS)}"
     spec = PartitionSpec(mesh.axis_names[0])
@@ -389,6 +606,9 @@ def _build_tp_op(
             activation,
             tk_modular.routing_moe,
             topk_impl,
+            w_dtype=w_dtype,
+            moe_plan_cls=tk_plan.RoutingMoEPlan,
+            gmm_plan_cls=tk_gmm_plan.RoutingGmmPlan,
         ),
         mesh=mesh,
         input_partition_specs=(spec,) * 7,
@@ -429,7 +649,14 @@ def _refusal(reason: str) -> ValueError:
     )
 
 
-def _prebuild_tp(layer, parallel, topk: int, renormalize: bool, activation: str) -> Any:
+def _prebuild_tp(
+    layer,
+    parallel,
+    topk: int,
+    renormalize: bool,
+    activation: str,
+    w_dtype: Any = None,
+) -> Any:
     """prebuild_routing_moe for tensor-parallel experts."""
     global _RANK_BUFFER
     if getattr(parallel, "is_sequence_parallel", False):
@@ -463,11 +690,22 @@ def _prebuild_tp(layer, parallel, topk: int, renormalize: bool, activation: str)
         layer.global_num_experts,
         layer.w2_weight.shape[1],
     )
-    return _build_tp_op(mesh, topk, renormalize, layer.scoring_func, activation)
+    return _build_tp_op(
+        mesh,
+        topk,
+        renormalize,
+        layer.scoring_func,
+        activation,
+        w_dtype=w_dtype,
+    )
 
 
 def prebuild_routing_moe(
-    layer, topk: int, renormalize: bool, activation: str
+    layer,
+    topk: int,
+    renormalize: bool,
+    activation: str,
+    w_dtype: Any = None,
 ) -> Any | None:
     """Build the routing MoE op for one layer, or None if USE_ROUTING_MOE is
     off. Raises for a layer it can't run rather than falling back to another
@@ -486,7 +724,14 @@ def prebuild_routing_moe(
     global _RANK_BUFFER
     parallel = layer.moe_config.moe_parallel_config
     if not parallel.use_ep:
-        return _prebuild_tp(layer, parallel, topk, renormalize, activation)
+        return _prebuild_tp(
+            layer,
+            parallel,
+            topk,
+            renormalize,
+            activation,
+            w_dtype=w_dtype,
+        )
     mesh = build_ep_mesh()
     order = ep_rank_order()
     if mesh is None or order is None:
@@ -523,6 +768,7 @@ def prebuild_routing_moe(
         None if order == tuple(range(ep)) else order,
         replica_groups,
         envs.ROUTING_MOE_REMOTE_SCATTER,
+        w_dtype=w_dtype,
     )
 
 

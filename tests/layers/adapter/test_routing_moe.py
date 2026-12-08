@@ -364,3 +364,166 @@ class TestOutputIsReduced:
     def test_defers_to_upstream_without_the_flag(self):
         with patch.object(envs, "USE_ROUTING_MOE", False):
             assert self._answer(armed=True) is False
+
+
+class TestWeightDtypeBridgeCompat:
+    """Zero-copy carrier weights forward `w_dtype` to `modular.routing_moe` when
+    supported and fall back to XLA bitcast on older Tokamax builds."""
+
+    def test_modern_kernel_forwards_w_dtype_with_zero_copy(self, monkeypatch):
+        import dataclasses
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class FakeGmmPlan:
+            acc_dtype: object = None
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class FakeMoEPlan:
+            remote_scatter: object = None
+            gmm_plan: object = None
+
+        def modern_kernel(*, plan=None, w_dtype=None):
+            del plan, w_dtype
+
+        monkeypatch.delenv("TPU_ROUTING_MOE_ACC_DTYPE", raising=False)
+        call_kwargs, use_in_kernel = bridge._build_routing_moe_call_kwargs(
+            modern_kernel,
+            moe_plan_cls=FakeMoEPlan,
+            gmm_plan_cls=FakeGmmPlan,
+            storage_w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+            w_dtype=jnp.int4,
+            remote_scatter=True,
+        )
+        assert use_in_kernel is True
+        assert call_kwargs == {
+            "plan": FakeMoEPlan(
+                remote_scatter=True,
+                gmm_plan=FakeGmmPlan(acc_dtype=jnp.float32),
+            ),
+            "w_dtype": jnp.dtype(jnp.int4),
+        }
+
+        w_carrier = lax.bitcast_convert_type(
+            jnp.array([[-8, 7]], dtype=jnp.int4), jnp.float4_e2m1fn
+        )
+        prepared = bridge._prepare_routing_moe_weight(
+            w_carrier, w_dtype=jnp.int4, use_in_kernel_bitcast=True
+        )
+        assert prepared.dtype == jnp.float4_e2m1fn
+        np.testing.assert_array_equal(
+            np.asarray(lax.bitcast_convert_type(prepared, jnp.int4)),
+            np.array([[-8, 7]], dtype=np.int8),
+        )
+
+    def test_generic_8bit_carrier_does_not_force_fp32_acc(self, monkeypatch):
+        import dataclasses
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class FakeGmmPlan:
+            acc_dtype: object = None
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class FakeMoEPlan:
+            gmm_plan: object = None
+
+        def modern_kernel(*, plan=None, w_dtype=None):
+            del plan, w_dtype
+
+        monkeypatch.delenv("TPU_ROUTING_MOE_ACC_DTYPE", raising=False)
+        call_kwargs, use_in_kernel = bridge._build_routing_moe_call_kwargs(
+            modern_kernel,
+            moe_plan_cls=FakeMoEPlan,
+            gmm_plan_cls=FakeGmmPlan,
+            storage_w_dtype=jnp.dtype(jnp.int8),
+            w_dtype=jnp.float8_e4m3fn,
+        )
+        assert use_in_kernel is True
+        assert call_kwargs == {"w_dtype": jnp.dtype(jnp.float8_e4m3fn)}
+
+    def test_legacy_kernel_without_w_dtype_falls_back_to_xla_bitcast(
+        self, monkeypatch
+    ):
+        import dataclasses
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class FakeGmmPlan:
+            acc_dtype: object = None
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class FakeMoEPlan:
+            remote_scatter: object = None
+
+        def legacy_kernel(*, moe_plan=None, gmm_plan=None):
+            del moe_plan, gmm_plan
+
+        monkeypatch.delenv("TPU_ROUTING_MOE_ACC_DTYPE", raising=False)
+        call_kwargs, use_in_kernel = bridge._build_routing_moe_call_kwargs(
+            legacy_kernel,
+            moe_plan_cls=FakeMoEPlan,
+            gmm_plan_cls=FakeGmmPlan,
+            storage_w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+            w_dtype=jnp.int4,
+            remote_scatter=False,
+        )
+        assert use_in_kernel is False
+        assert call_kwargs == {
+            "moe_plan": FakeMoEPlan(remote_scatter=False),
+            "gmm_plan": FakeGmmPlan(acc_dtype=jnp.float32),
+        }
+
+        w_carrier = lax.bitcast_convert_type(
+            jnp.array([[-8, 7]], dtype=jnp.int4), jnp.float4_e2m1fn
+        )
+        prepared = bridge._prepare_routing_moe_weight(
+            w_carrier, w_dtype=jnp.int4, use_in_kernel_bitcast=False
+        )
+        assert prepared.dtype == jnp.int4
+        np.testing.assert_array_equal(
+            np.asarray(prepared), np.array([[-8, 7]], dtype=np.int8)
+        )
+
+    def test_rejects_mismatched_bitwidth_carrier(self):
+        import dataclasses
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class FakeGmmPlan:
+            acc_dtype: object = None
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class FakeMoEPlan:
+            gmm_plan: object = None
+
+        def modern_kernel(*, plan=None, w_dtype=None):
+            del plan, w_dtype
+
+        with pytest.raises(ValueError, match="same bitwidth"):
+            bridge._build_routing_moe_call_kwargs(
+                modern_kernel,
+                moe_plan_cls=FakeMoEPlan,
+                gmm_plan_cls=FakeGmmPlan,
+                storage_w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+                w_dtype=jnp.int4,
+            )
+
+    def test_prebuild_forwards_w_dtype(self):
+        seen_kw = []
+        _prebuild(
+            _tp_layer(),
+            build_tp_op=lambda *_args, **kw: seen_kw.append(kw) or "tp_op",
+        )
+        assert seen_kw[0].get("w_dtype") is None
+
+
+def test_make_routing_gmm_plan_acc_dtype_only_for_4bit(monkeypatch):
+    import dataclasses
+
+    @dataclasses.dataclass
+    class DummyPlan:
+        acc_dtype: object = None
+
+    monkeypatch.delenv("TPU_ROUTING_MOE_ACC_DTYPE", raising=False)
+    # FP8 default: returns None so Tokamax default bf16 accumulator is kept.
+    assert bridge._make_routing_gmm_plan(DummyPlan, is_4bit=False) is None
+    # 4-bit weights (FP4 / INT4 / UINT4): acc_dtype defaults to float32.
+    p_4bit = bridge._make_routing_gmm_plan(DummyPlan, is_4bit=True)
+    assert p_4bit == DummyPlan(acc_dtype=jnp.float32)
