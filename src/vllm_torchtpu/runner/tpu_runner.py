@@ -8053,7 +8053,12 @@ class TPUModelRunner(GPUModelRunner):
         real spec-decode warmup only pairs large token buckets with a single
         request, so a step that brings a long prefill chunk next to a batch
         of verify requests would compile them mid-serving, and each such
-        compile allocates HBM scratch next to a full KV cache."""
+        compile allocates HBM scratch next to a full KV cache.
+
+        When a `TokenLookbackModel` has `extra_spec_cols > 0`, also warms
+        `compiled_shift_lookback_token_ids` (across
+        `_chunk_request_capacities()`) and `compiled_slice_lookback_token_ids`
+        so neither compiles mid-serving."""
         if not (self.scheduler_config.async_scheduling and self._is_async_drafter):
             return
         subtract, extract = self._async_spec_glue_shapes()

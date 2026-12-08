@@ -193,11 +193,12 @@ def test_should_configure_lookback_staging_via_init_token_lookback(
     runner = object.__new__(TPUModelRunner)
     runner.model = _DummyLookbackModel(depth=depth) if is_mixin else _DummyPlainModel()
     runner.max_num_reqs = 16
+    # Large max_model_len confirms staging width depends only on depth + K.
     runner.max_model_len = 65536
     runner.device = torch.device("cpu")
     runner.scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
     runner.speculative_config = (
-        SimpleNamespace(num_speculative_tokens=spec_k, method="ngram")
+        SimpleNamespace(num_speculative_tokens=spec_k, method="mtp")
         if spec_k > 0
         else None
     )
@@ -607,8 +608,27 @@ def test_should_stage_fenced_lookback_on_tpu(async_scheduling: bool) -> None:
 
 
 @pytest.mark.tpu_test
-def test_should_shift_lookback_for_async_spec_rejections_on_tpu() -> None:
+def test_should_shift_lookback_for_async_spec_rejections_on_tpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import torch_tpu  # noqa: F401
+
+    from vllm_torchtpu.runner import token_lookback as tl_mod
+
+    compiled_calls: list[str] = []
+    orig_shift_tpu = tl_mod._shift_lookback_token_ids_tpu
+    orig_slice_tpu = tl_mod._slice_lookback_token_ids_tpu
+
+    def _spy_shift_tpu(*args):
+        compiled_calls.append("shift")
+        return orig_shift_tpu(*args)
+
+    def _spy_slice_tpu(*args):
+        compiled_calls.append("slice")
+        return orig_slice_tpu(*args)
+
+    monkeypatch.setattr(tl_mod, "_shift_lookback_token_ids_tpu", _spy_shift_tpu)
+    monkeypatch.setattr(tl_mod, "_slice_lookback_token_ids_tpu", _spy_slice_tpu)
 
     dev = torch.device("tpu:0")
     runner = _make_runner(
@@ -661,6 +681,24 @@ def test_should_shift_lookback_for_async_spec_rejections_on_tpu() -> None:
         [-1, -1, -1],
     ]
 
+    # Without pending async rejections, _prepare_inputs runs the compiled TPU slice.
+    runner._pre_async_results = None
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output([1, 1, 1, 1]), 0, 4, 4)
+    unshifted = buf.current
+    assert unshifted is not None
+    assert unshifted.device.type == "tpu"
+    assert unshifted.dtype == torch.int32
+    assert unshifted.shape == (6, 3)
+    assert unshifted.cpu().tolist() == [
+        [-1, -1, 109],
+        [-1, -1, -1],
+        [-1, -1, -1],
+        [401, 400, -1],
+        [-1, -1, -1],
+        [-1, -1, -1],
+    ]
+    assert compiled_calls == ["shift", "slice"]
+
 
 def test_should_precompile_lookback_shift_and_slice_in_async_spec_glue(
     monkeypatch: pytest.MonkeyPatch,
@@ -668,23 +706,28 @@ def test_should_precompile_lookback_shift_and_slice_in_async_spec_glue(
     """_precompile_async_spec_glue warms lookback shift for each chunk capacity
     and the unshifted slice when extra_spec_cols > 0, and skips otherwise."""
     warmed_shifts: list[
-        tuple[tuple[int, ...], int, tuple[int, ...], tuple[int, ...]]
+        tuple[
+            tuple[tuple[int, ...], torch.dtype],
+            int,
+            tuple[tuple[int, ...], torch.dtype],
+            tuple[tuple[int, ...], torch.dtype],
+        ]
     ] = []
-    warmed_slices: list[tuple[tuple[int, ...], int]] = []
+    warmed_slices: list[tuple[tuple[tuple[int, ...], torch.dtype], int]] = []
 
     def _record_shift(staged, depth, num_rejected, seq_idx):
         warmed_shifts.append(
             (
-                tuple(staged.shape),
+                (tuple(staged.shape), staged.dtype),
                 depth,
-                tuple(num_rejected.shape),
-                tuple(seq_idx.shape),
+                (tuple(num_rejected.shape), num_rejected.dtype),
+                (tuple(seq_idx.shape), seq_idx.dtype),
             )
         )
         return staged[:, :depth]
 
     def _record_slice(staged, depth):
-        warmed_slices.append((tuple(staged.shape), depth))
+        warmed_slices.append(((tuple(staged.shape), staged.dtype), depth))
         return staged[:, :depth]
 
     monkeypatch.setattr(
@@ -718,10 +761,10 @@ def test_should_precompile_lookback_shift_and_slice_in_async_spec_glue(
 
     TPUModelRunner._precompile_async_spec_glue(runner)
     assert warmed_shifts == [
-        ((32, 8), 3, (48,), (16,)),
-        ((32, 8), 3, (48,), (32,)),
+        (((32, 8), torch.int32), 3, ((48,), torch.int32), ((16,), torch.int32)),
+        (((32, 8), torch.int32), 3, ((48,), torch.int32), ((32,), torch.int32)),
     ]
-    assert warmed_slices == [((32, 8), 3)]
+    assert warmed_slices == [(((32, 8), torch.int32), 3)]
 
     warmed_shifts.clear()
     warmed_slices.clear()
